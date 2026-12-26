@@ -1,5 +1,3 @@
-const LEGACY_COLAB_URL = 'https://colab.research.google.com/';
-const DEFAULT_COLAB_URL = 'https://colab.research.google.com/github/wooseoklee91-dot/chrome-auto-ocr-pdf/blob/main/colab_ocr_pdf.ipynb';
 const LOCAL_STUDIO_URL = 'http://127.0.0.1:8765';
 
 const els = {
@@ -8,15 +6,11 @@ const els = {
   sessionSelect: document.getElementById('sessionSelect'),
   filenameInput: document.getElementById('filenameInput'),
   sendToLocalStudioBtn: document.getElementById('sendToLocalStudioBtn'),
-  sendToColabBtn: document.getElementById('sendToColabBtn'),
   quickPdfBtn: document.getElementById('quickPdfBtn'),
-  downloadNotebookBtn: document.getElementById('downloadNotebookBtn'),
   resumeCaptureBtn: document.getElementById('resumeCaptureBtn'),
   dedupeBtn: document.getElementById('dedupeBtn'),
   refreshBtn: document.getElementById('refreshBtn'),
   clearAllBtn: document.getElementById('clearAllBtn'),
-  colabUrlInput: document.getElementById('colabUrlInput'),
-  saveColabUrlBtn: document.getElementById('saveColabUrlBtn'),
   progressPanel: document.getElementById('progressPanel'),
   progressTitle: document.getElementById('progressTitle'),
   progressMeta: document.getElementById('progressMeta'),
@@ -50,12 +44,6 @@ function getSafeFilename(suffix = '_image.pdf') {
   return `${base}${suffix}`;
 }
 
-function getTargetColabUrl() {
-  const val = (els.colabUrlInput.value || '').trim();
-  if (/^https?:\/\//i.test(val)) return val;
-  return DEFAULT_COLAB_URL;
-}
-
 function triggerDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -73,7 +61,6 @@ function updateStats() {
   const hasPages = pages.length > 0;
   els.emptyState.classList.toggle('hidden', hasPages);
   els.sendToLocalStudioBtn.disabled = !hasPages || isBusy;
-  els.sendToColabBtn.disabled = !hasPages || isBusy;
   els.quickPdfBtn.disabled = !hasPages || isBusy;
   els.dedupeBtn.disabled = pages.length < 2 || isBusy;
   els.clearAllBtn.disabled = !currentSessionId || isBusy;
@@ -229,6 +216,22 @@ async function buildImagePdfBlob() {
   return new Blob([finalBytes], { type: 'application/pdf' });
 }
 
+async function pingLocalStudio(timeoutMs = 1000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const ping = await fetch(`${LOCAL_STUDIO_URL}/api/health`, {
+      method: 'GET',
+      signal: ctrl.signal,
+    });
+    return ping.ok;
+  } catch (_) {
+    return false;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 async function sendToLocalStudio() {
   if (isBusy || pages.length === 0) return;
   isBusy = true;
@@ -238,12 +241,17 @@ async function sendToLocalStudio() {
     const pdfBlob = await buildImagePdfBlob();
     const filename = getSafeFilename('_image.pdf');
 
-    let serverUp = false;
-    try {
-      const ping = await fetch(`${LOCAL_STUDIO_URL}/api/health`, { method: 'GET' });
-      serverUp = ping.ok;
-    } catch (_) {
-      serverUp = false;
+    let serverUp = await pingLocalStudio(1000);
+    if (!serverUp) {
+      setProgress('로컬 Studio 엔진 깨우는 중...', `${pages.length}장`, 92, '내 PC의 Book OCR Studio 백그라운드 서버를 실행하고 있습니다...');
+      try {
+        window.location.href = 'bookocr://silent';
+      } catch (_) {}
+      for (let i = 0; i < 8; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        serverUp = await pingLocalStudio(900);
+        if (serverUp) break;
+      }
     }
 
     if (!serverUp) {
@@ -252,7 +260,7 @@ async function sendToLocalStudio() {
         '로컬 Studio가 꺼져 있어 파일로 저장했습니다',
         `${pages.length}장`,
         100,
-        `바탕화면의 [Book OCR Studio] 아이콘을 더블클릭해 실행한 뒤, 방금 저장된 "${filename}" 파일을 끌어다 놓으세요.`
+        `Fourons Hub 또는 바탕화면의 [Book OCR Studio]를 실행한 뒤, 방금 저장된 "${filename}" 파일을 끌어다 놓으세요.`
       );
       return;
     }
@@ -285,7 +293,7 @@ async function sendToLocalStudio() {
   }
 }
 
-async function buildAndDownloadImagePdf(openColabAfter = false) {
+async function buildAndDownloadImagePdf() {
   if (isBusy || pages.length === 0) return;
   isBusy = true;
   updateStats();
@@ -294,19 +302,7 @@ async function buildAndDownloadImagePdf(openColabAfter = false) {
     const pdfBlob = await buildImagePdfBlob();
     const filename = getSafeFilename('_image.pdf');
     triggerDownload(pdfBlob, filename);
-
-    if (openColabAfter) {
-      const colabUrl = getTargetColabUrl();
-      chrome.tabs.create({ url: colabUrl, active: true });
-      setProgress(
-        'Colab으로 넘기기 완료!',
-        `${pages.length}장`,
-        100,
-        `① "${filename}" 다운로드 완료 (Ctrl+J 확인) → ② 열린 Colab 탭에서 이 파일을 업로드해 GPU OCR을 실행하세요.`
-      );
-    } else {
-      setProgress('이미지 PDF 저장 완료!', `${pages.length}장`, 100, `"${filename}" 다운로드 완료 (Ctrl+J 확인)`);
-    }
+    setProgress('이미지 PDF 저장 완료!', `${pages.length}장`, 100, `"${filename}" 다운로드 완료 (Ctrl+J 확인)`);
   } catch (err) {
     setProgress('오류 발생', '', 0, err && err.message ? err.message : String(err));
   } finally {
@@ -389,34 +385,10 @@ async function removeDuplicatePages() {
   }
 }
 
-async function downloadColabNotebook() {
-  try {
-    const res = await fetch(chrome.runtime.getURL('colab_ocr_pdf.ipynb'));
-    const blob = await res.blob();
-    triggerDownload(blob, 'colab_ocr_pdf.ipynb');
-    setProgress(
-      'Colab 노트북 다운로드 완료!',
-      '',
-      100,
-      'colab_ocr_pdf.ipynb 파일을 Google Colab에 업로드한 뒤 주소창 URL을 위 입력칸에 저장해 두세요.'
-    );
-  } catch (err) {
-    setProgress('노트북 다운로드 실패', '', 0, err && err.message ? err.message : String(err));
-  }
-}
-
 els.sendToLocalStudioBtn.addEventListener('click', sendToLocalStudio);
-els.sendToColabBtn.addEventListener('click', () => buildAndDownloadImagePdf(true));
-els.quickPdfBtn.addEventListener('click', () => buildAndDownloadImagePdf(false));
-els.downloadNotebookBtn.addEventListener('click', downloadColabNotebook);
+els.quickPdfBtn.addEventListener('click', buildAndDownloadImagePdf);
 els.dedupeBtn.addEventListener('click', removeDuplicatePages);
 els.refreshBtn.addEventListener('click', loadPages);
-
-els.saveColabUrlBtn.addEventListener('click', async () => {
-  const url = (els.colabUrlInput.value || '').trim() || DEFAULT_COLAB_URL;
-  await chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings: { colabUrl: url } });
-  setProgress('Colab URL 저장됨', '', 100, `앞으로 [PDF 생성 & Colab으로 넘기기] 클릭 시 ${url} 이 열립니다.`);
-});
 
 els.resumeCaptureBtn.addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'RESUME_LAST_TAB', settings: { sessionId: currentSessionId } }, (res) => {
@@ -450,17 +422,8 @@ els.clearAllBtn.addEventListener('click', async () => {
 (async function init() {
   const params = new URLSearchParams(location.search);
   const requestedSession = params.get('session') || null;
-  const [activeId, settingsRes] = await Promise.all([
-    AutoOCRDB.getMeta('activeSessionId', null),
-    new Promise((resolve) => chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, resolve)),
-  ]);
+  const activeId = await AutoOCRDB.getMeta('activeSessionId', null);
   currentSessionId = requestedSession || activeId || null;
-
-  if (settingsRes && settingsRes.settings && settingsRes.settings.colabUrl && settingsRes.settings.colabUrl !== LEGACY_COLAB_URL) {
-    els.colabUrlInput.value = settingsRes.settings.colabUrl;
-  } else {
-    els.colabUrlInput.value = DEFAULT_COLAB_URL;
-  }
 
   await loadPages();
 })();

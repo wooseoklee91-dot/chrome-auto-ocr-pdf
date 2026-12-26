@@ -13,7 +13,6 @@ const els = {
   clearBtn: document.getElementById('clearBtn'),
 
   keyMode: document.getElementById('keyMode'),
-  colabUrl: document.getElementById('colabUrl'),
   captureFormat: document.getElementById('captureFormat'),
   maxPages: document.getElementById('maxPages'),
   stablePolls: document.getElementById('stablePolls'),
@@ -34,14 +33,9 @@ function sendMessage(msg) {
   });
 }
 
-const LEGACY_COLAB_URL = 'https://colab.research.google.com/';
-const DEFAULT_COLAB_URL = 'https://colab.research.google.com/github/wooseoklee91-dot/chrome-auto-ocr-pdf/blob/main/colab_ocr_pdf.ipynb';
-
 function readSettingsFromUI() {
-  const rawColabUrl = (els.colabUrl.value || '').trim();
   return {
     keyMode: els.keyMode.value,
-    colabUrl: !rawColabUrl || rawColabUrl === LEGACY_COLAB_URL ? DEFAULT_COLAB_URL : rawColabUrl,
     captureFormat: els.captureFormat.value,
     maxPages: Math.max(0, parseInt(els.maxPages.value, 10) || 0),
     stablePolls: Math.max(1, parseInt(els.stablePolls.value, 10) || 2),
@@ -55,7 +49,6 @@ function readSettingsFromUI() {
 function applySettingsToUI(s) {
   if (!s) return;
   els.keyMode.value = s.keyMode || 'cdp';
-  els.colabUrl.value = !s.colabUrl || s.colabUrl === LEGACY_COLAB_URL ? DEFAULT_COLAB_URL : s.colabUrl;
   els.captureFormat.value = s.captureFormat || 'png';
   els.maxPages.value = s.maxPages != null ? s.maxPages : 0;
   els.stablePolls.value = s.stablePolls != null ? s.stablePolls : 2;
@@ -111,7 +104,7 @@ function renderState(st) {
   if (running) {
     els.statusDot.classList.add('running');
     els.statusLabel.textContent = '캡처 실행 중';
-    els.toggleBtn.textContent = '캡처 중지 및 PDF 스튜디오로';
+    els.toggleBtn.textContent = '캡처 중지 및 보관함으로';
     els.toggleBtn.classList.add('stop');
     els.clearBtn.disabled = true;
   } else if (currentState.phase === 'error') {
@@ -140,7 +133,6 @@ async function persistSettings() {
 
 [
   els.keyMode,
-  els.colabUrl,
   els.captureFormat,
   els.maxPages,
   els.stablePolls,

@@ -3,16 +3,16 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto Capture → Colab OCR PDF</title>
+  <title>Book OCR Studio 캡처</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
   <div class="app">
     <header class="header">
       <div class="brand">
-        <div class="logo">PDF</div>
+        <div class="logo">BOOK</div>
         <div>
-          <h1>Auto Capture → Colab OCR</h1>
+          <h1>Book OCR Studio 캡처</h1>
           <p class="subtitle">단축키: <kbd>Alt+Shift+S</kbd> 시작/중지</p>
         </div>
       </div>
@@ -42,13 +42,13 @@
         </button>
       </div>
       <div class="secondary-row">
-        <button id="openStudioBtn" class="btn btn-secondary">PDF 스튜디오 / Colab 열기</button>
+        <button id="openStudioBtn" class="btn btn-secondary">캡처 보관함 열기</button>
         <button id="clearBtn" class="btn btn-ghost" title="선택한 세션의 캡처 이미지만 삭제합니다">세션 삭제</button>
       </div>
     </div>
 
     <details class="settings" id="settingsDetails" open>
-      <summary>캡처 및 Colab 설정</summary>
+      <summary>캡처 설정</summary>
       <div class="settings-grid">
         <label class="field">
           <span>오른쪽 화살표 방식</span>
@@ -56,11 +56,6 @@
             <option value="cdp">실제 키 입력 (CDP, 권장)</option>
             <option value="js">JS 이벤트 (디버거 배너 없음)</option>
           </select>
-        </label>
-
-        <label class="field">
-          <span>내 Colab 노트북 URL (선택)</span>
-          <input id="colabUrl" type="url" placeholder="https://colab.research.google.com/drive/..." />
         </label>
 
         <div class="field-row">

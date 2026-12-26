@@ -1,15 +1,15 @@
 :root {
-  --bg: #f8fafc;
+  --bg: #faf8f5;
   --surface: #ffffff;
-  --text: #0f172a;
-  --muted: #64748b;
-  --border: #e2e8f0;
-  --primary: #2563eb;
-  --primary-hover: #1d4ed8;
+  --text: #1c1917;
+  --muted: #6f6a63;
+  --border: #e5dfd5;
+  --primary: #c96442;
+  --primary-hover: #b55434;
   --danger: #dc2626;
   --danger-hover: #b91c1c;
-  --success: #16a34a;
-  --warning: #d97706;
+  --success: #2f7d57;
+  --warning: #b45309;
   --radius: 10px;
 }
 
@@ -40,18 +40,18 @@ body {
 }
 
 .logo {
-  width: 36px;
+  width: 38px;
   height: 36px;
   border-radius: 9px;
-  background: linear-gradient(135deg, #2563eb, #4f46e5);
+  background: linear-gradient(135deg, #c96442, #9f4628);
   color: #fff;
   font-weight: 800;
-  font-size: 12px;
+  font-size: 10.5px;
   display: flex;
   align-items: center;
   justify-content: center;
-  letter-spacing: 0.4px;
-  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25);
+  letter-spacing: 0.3px;
+  box-shadow: 0 2px 6px rgba(201, 100, 66, 0.28);
 }
 
 .header h1 {
@@ -123,7 +123,7 @@ kbd {
 
 .page-pill {
   margin-left: auto;
-  background: #eff6ff;
+  background: #f6e7e1;
   color: var(--primary);
   font-weight: 700;
   font-size: 11px;
@@ -277,7 +277,7 @@ input[type="url"] {
 select:focus,
 input[type="number"]:focus,
 input[type="url"]:focus {
-  outline: 2px solid rgba(37, 99, 235, 0.25);
+  outline: 2px solid rgba(201, 100, 66, 0.25);
   border-color: var(--primary);
 }
 

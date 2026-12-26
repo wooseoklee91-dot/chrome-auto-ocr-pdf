@@ -3,16 +3,16 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PDF 스튜디오 — Auto Capture → Colab OCR</title>
+  <title>Book OCR Studio — 캡처 보관함</title>
   <link rel="stylesheet" href="studio.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="logo">PDF</div>
+      <div class="logo">BOOK</div>
       <div>
-        <h1>PDF 스튜디오 (Colab GPU OCR 연동)</h1>
-        <p class="subtitle">캡처한 이미지를 빠르게 PDF로 묶어 Google Colab(T4 GPU)로 넘깁니다.</p>
+        <h1>Book OCR Studio — 캡처 보관함</h1>
+        <p class="subtitle">캡처한 페이지를 정리해 내 PC의 Book OCR Studio(로컬 병렬 OCR)로 바로 전송합니다.</p>
       </div>
     </div>
     <div class="top-stats">
@@ -37,28 +37,13 @@
       </div>
 
       <div class="toolbar-actions">
-        <button id="sendToLocalStudioBtn" class="btn btn-primary" title="내 PC의 Book OCR Studio 웹앱(127.0.0.1:8765)으로 바로 전송해 병렬 OCR을 시작합니다">⚡ 로컬 Studio로 바로 보내기</button>
-        <button id="sendToColabBtn" class="btn btn-secondary">Colab으로 넘기기</button>
+        <button id="sendToLocalStudioBtn" class="btn btn-primary" title="내 PC의 Book OCR Studio 웹앱(127.0.0.1:8765)으로 바로 전송해 병렬 OCR을 시작합니다">⚡ Book OCR Studio로 바로 변환</button>
         <button id="quickPdfBtn" class="btn btn-secondary" title="이미지 PDF만 다운로드합니다">이미지 PDF만 저장</button>
-        <button id="downloadNotebookBtn" class="btn btn-secondary" title="Google Colab에 업로드할 OCR 노트북(.ipynb) 내려받기">노트북(.ipynb) 받기</button>
         <button id="resumeCaptureBtn" class="btn btn-secondary" title="이전 캡처 탭으로 이동해 이어서 캡처합니다">캡처 재개</button>
         <button id="dedupeBtn" class="btn btn-secondary" title="연속으로 중복 캡처된 페이지를 자동으로 찾아 제거합니다">중복 제거</button>
         <button id="refreshBtn" class="btn btn-ghost">새로고침</button>
         <button id="clearAllBtn" class="btn btn-ghost danger-hover">세션 삭제</button>
       </div>
-    </section>
-
-    <section class="colab-config">
-      <div class="colab-config-row">
-        <label class="colab-url-field">
-          <span>내 Colab 노트북 URL</span>
-          <input id="colabUrlInput" type="url" placeholder="https://colab.research.google.com/drive/... (비워두면 Colab 기본 화면이 열립니다)" />
-        </label>
-        <button id="saveColabUrlBtn" class="btn btn-secondary">URL 저장</button>
-      </div>
-      <p class="colab-hint">
-        <strong>GitHub 자동 연동</strong>이 기본 설정되어 있어, 별도 <code>.ipynb</code> 업로드 없이 <strong>[PDF 생성 &amp; Colab으로 넘기기]</strong>를 누르면 최신 파이프라인 노트북이 바로 열립니다. (Colab에서 실행 시 <code>git pull</code>로 자동 업데이트)
-      </p>
     </section>
 
     <section class="progress-panel hidden" id="progressPanel">

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Auto Capture → Colab OCR PDF",
-  "version": "2.0.0",
-  "description": "현재 보이는 화면을 캡처하고 오른쪽 화살표를 누른 뒤 렌더링 완료 시 재캡처를 반복하여 PDF로 묶고 Google Colab GPU OCR로 넘깁니다.",
+  "name": "Book OCR Studio — 자동 캡처",
+  "version": "3.0.0",
+  "description": "웹 전자책 화면을 자동 전체화면으로 넘기며 캡처한 뒤, 내 PC의 Book OCR Studio로 바로 전송해 PDF · EPUB · MD로 변환합니다.",
   "permissions": [
     "tabs",
     "debugger",
@@ -14,7 +14,7 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Auto Capture → Colab OCR PDF",
+    "default_title": "Book OCR Studio — 자동 캡처",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

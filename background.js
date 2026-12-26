@@ -15,7 +15,6 @@ const DEFAULT_SETTINGS = {
   maxPages: 0,               // 0 = infinite
   autoOpenStudio: true,      // open Studio tab on stop
   autoFullscreen: true,      // enter F11 fullscreen when capture starts & restore on stop
-  colabUrl: 'https://colab.research.google.com/github/wooseoklee91-dot/chrome-auto-ocr-pdf/blob/main/colab_ocr_pdf.ipynb', // GitHub-synced Colab notebook URL
   clearBeforeStart: false,   // kept for compatibility (new capture always isolates session)
 };
 
@@ -44,16 +43,9 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-const LEGACY_COLAB_URL = 'https://colab.research.google.com/';
-const GITHUB_COLAB_URL = 'https://colab.research.google.com/github/wooseoklee91-dot/chrome-auto-ocr-pdf/blob/main/colab_ocr_pdf.ipynb';
-
 async function getSettings() {
   const stored = await chrome.storage.local.get('settings');
-  const merged = Object.assign({}, DEFAULT_SETTINGS, stored.settings || {});
-  if (!merged.colabUrl || merged.colabUrl === LEGACY_COLAB_URL) {
-    merged.colabUrl = GITHUB_COLAB_URL;
-  }
-  return merged;
+  return Object.assign({}, DEFAULT_SETTINGS, stored.settings || {});
 }
 
 async function saveSettings(patch) {
