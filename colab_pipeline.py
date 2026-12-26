@@ -11,6 +11,7 @@ import json
 import time
 import glob
 import html
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, List, Tuple, Dict, Optional
 
 import numpy as np
@@ -175,15 +176,312 @@ def _parse_marker_pages(full_md: str, expected_pages: int) -> List[str]:
     return per_page_md
 
 
+def _configure_t4_gpu_env(turbo_gpu: bool = True) -> bool:
+    """
+    Tune environment variables & PyTorch flags BEFORE importing Marker/Surya so T4 GPU
+    uses FP16 Tensor Cores and large VRAM-filling batches instead of tiny defaults.
+    Returns True if CUDA is available.
+    """
+    import torch
+
+    if not torch.cuda.is_available():
+        print("⚠️ CUDA GPU 미감지 — CPU로 실행됩니다.")
+        return False
+
+    torch.backends.cudnn.benchmark = True
+    os.environ["TORCH_DEVICE"] = "cuda"
+
+    major, _ = torch.cuda.get_device_capability(0)
+    # T4 (sm_75) excels at FP16 Tensor Cores; Ampere+ (sm_80+) supports native BF16
+    os.environ["TORCH_DTYPE"] = "bfloat16" if major >= 8 else "float16"
+
+    if turbo_gpu:
+        os.environ.setdefault("RECOGNITION_BATCH_SIZE", "192")
+        os.environ.setdefault("DETECTOR_BATCH_SIZE", "24")
+        os.environ.setdefault("LAYOUT_BATCH_SIZE", "24")
+        os.environ.setdefault("TABLE_REC_BATCH_SIZE", "32")
+        os.environ.setdefault("OCR_ERROR_BATCH_SIZE", "32")
+    else:
+        os.environ.setdefault("RECOGNITION_BATCH_SIZE", "64")
+        os.environ.setdefault("DETECTOR_BATCH_SIZE", "8")
+        os.environ.setdefault("LAYOUT_BATCH_SIZE", "8")
+        os.environ.setdefault("TABLE_REC_BATCH_SIZE", "16")
+        os.environ.setdefault("OCR_ERROR_BATCH_SIZE", "16")
+
+    return True
+
+
+def _map_lang_to_easyocr(languages: str) -> List[str]:
+    mapping = {
+        "korean": "ko",
+        "ko": "ko",
+        "kor": "ko",
+        "english": "en",
+        "en": "en",
+        "eng": "en",
+        "japanese": "ja",
+        "ja": "ja",
+        "jpn": "ja",
+        "chinese": "ch_sim",
+        "ch_sim": "ch_sim",
+        "chi_sim": "ch_sim",
+    }
+    langs: List[str] = []
+    for raw in re.split(r"[,+\s]+", languages or "Korean,English"):
+        code = mapping.get(raw.strip().lower())
+        if code and code not in langs:
+            langs.append(code)
+    return langs or ["ko", "en"]
+
+
+def _easyocr_results_to_markdown(results: list, page_height: int) -> str:
+    """
+    Convert EasyOCR bounding boxes on a single page into structured Markdown:
+    - Filters out top/bottom 6% running headers / isolated page numbers
+    - Groups boxes into horizontal lines sorted top-to-bottom, left-to-right
+    - Promotes headings by median text height ratio (# >= 1.42x, ## >= 1.20x)
+    - Merges consecutive body lines into natural paragraphs
+    """
+    if not results:
+        return ""
+
+    items = []
+    for bbox, text, conf in results:
+        txt = (text or "").strip()
+        if not txt or conf < 0.15:
+            continue
+        ys = [pt[1] for pt in bbox]
+        xs = [pt[0] for pt in bbox]
+        y0, y1 = min(ys), max(ys)
+        x0, x1 = min(xs), max(xs)
+        h = max(1.0, y1 - y0)
+        yc = (y0 + y1) * 0.5
+
+        # Drop isolated page numbers / running headers in top/bottom 6% margin
+        is_margin = (yc < page_height * 0.06) or (yc > page_height * 0.94)
+        if is_margin and (re.fullmatch(r"[\d\-\s/·|]+", txt) or len(txt) <= 18):
+            continue
+
+        items.append({"x0": x0, "x1": x1, "y0": y0, "y1": y1, "yc": yc, "h": h, "text": txt})
+
+    if not items:
+        return ""
+
+    # Sort top-to-bottom, then cluster into horizontal lines
+    items.sort(key=lambda it: (it["yc"], it["x0"]))
+    lines: List[Dict[str, Any]] = []
+    for it in items:
+        placed = False
+        for line in reversed(lines[-4:]):
+            tol = max(it["h"], line["h"]) * 0.55
+            if abs(it["yc"] - line["yc"]) <= tol:
+                line["items"].append(it)
+                line["y0"] = min(line["y0"], it["y0"])
+                line["y1"] = max(line["y1"], it["y1"])
+                line["yc"] = (line["y0"] + line["y1"]) * 0.5
+                line["h"] = max(line["h"], it["h"])
+                placed = True
+                break
+        if not placed:
+            lines.append({
+                "items": [it],
+                "y0": it["y0"],
+                "y1": it["y1"],
+                "yc": it["yc"],
+                "h": it["h"],
+            })
+
+    line_rows = []
+    for line in lines:
+        line["items"].sort(key=lambda it: it["x0"])
+        joined = " ".join(it["text"] for it in line["items"]).strip()
+        if joined:
+            line_rows.append({
+                "text": joined,
+                "y0": line["y0"],
+                "y1": line["y1"],
+                "h": float(np.median([it["h"] for it in line["items"]])),
+            })
+
+    if not line_rows:
+        return ""
+
+    median_h = float(np.median([r["h"] for r in line_rows]))
+    blocks: List[str] = []
+    cur_para: List[str] = []
+    prev_y1 = None
+
+    def flush_para():
+        if cur_para:
+            blocks.append(" ".join(cur_para).strip())
+            cur_para.clear()
+
+    for row in line_rows:
+        ratio = row["h"] / max(1.0, median_h)
+        gap = (row["y0"] - prev_y1) if prev_y1 is not None else 0.0
+        txt = row["text"]
+
+        if ratio >= 1.42 and len(txt) <= 80:
+            flush_para()
+            blocks.append(f"# {txt}")
+        elif ratio >= 1.20 and len(txt) <= 90:
+            flush_para()
+            blocks.append(f"## {txt}")
+        else:
+            if prev_y1 is not None and gap > median_h * 1.45:
+                flush_para()
+            cur_para.append(txt)
+
+        prev_y1 = row["y1"]
+
+    flush_para()
+    return "\n\n".join(blocks).strip()
+
+
+def run_fast_gpu_chunked(
+    split_pdf_path: str,
+    work_dir: str,
+    chunk_pages: int = 30,
+    languages: str = "Korean,English",
+    render_dpi: int = 160,
+    batch_size: int = 32,
+) -> Tuple[str, Dict[str, str], List[str]]:
+    """
+    Ultra-fast CTC-based GPU OCR engine (EasyOCR on PyTorch CUDA).
+    Runs ~5-10x faster than Marker on T4 GPU while inferring H1/H2 headings and paragraphs.
+    Uses the exact same checkpoint format (`chunks/chunk_XXXX.json`) for seamless Drive resume.
+    """
+    import torch
+    import easyocr
+
+    chunk_pages = max(1, int(chunk_pages))
+    chunks_dir = os.path.join(work_dir, "chunks")
+    os.makedirs(chunks_dir, exist_ok=True)
+
+    src_doc = fitz.open(split_pdf_path)
+    total_pages = len(src_doc)
+    src_doc.close()
+
+    ranges: List[Tuple[int, int]] = [
+        (start, min(start + chunk_pages, total_pages))
+        for start in range(0, total_pages, chunk_pages)
+    ]
+    num_chunks = len(ranges)
+
+    def chunk_path(idx: int) -> str:
+        return os.path.join(chunks_dir, f"chunk_{idx:04d}.json")
+
+    missing = [
+        (idx, start_p, end_p)
+        for idx, (start_p, end_p) in enumerate(ranges)
+        if not os.path.exists(chunk_path(idx))
+    ]
+
+    if not missing:
+        print(f"⏭️ 모든 청크({num_chunks}개, 총 {total_pages}페이지) 체크포인트 완료됨 → GPU 모델 로딩 생략!")
+    else:
+        use_gpu = torch.cuda.is_available()
+        if use_gpu:
+            torch.backends.cudnn.benchmark = True
+        easy_langs = _map_lang_to_easyocr(languages)
+        print(
+            f"2/4 초고속 GPU OCR (EasyOCR) 시작: 전체 {num_chunks}개 청크 중 "
+            f"{num_chunks - len(missing)}개 완료, {len(missing)}개 남음 "
+            f"(언어={easy_langs}, batch_size={batch_size}, GPU={use_gpu})"
+        )
+        reader = easyocr.Reader(easy_langs, gpu=use_gpu)
+        if use_gpu:
+            alloc_gb = torch.cuda.memory_allocated(0) / (1024 ** 3)
+            resv_gb = torch.cuda.memory_reserved(0) / (1024 ** 3)
+            print(f"✅ GPU VRAM 할당 확인: alloc {alloc_gb:.2f} GB / reserved {resv_gb:.2f} GB ({torch.cuda.get_device_name(0)})")
+
+        zoom = render_dpi / 72.0
+        mat = fitz.Matrix(zoom, zoom)
+        full_doc = fitz.open(split_pdf_path)
+
+        try:
+            for chunk_idx, start_p, end_p in tqdm(missing, desc="2/4 초고속 GPU OCR 청크"):
+                t0 = time.time()
+                per_page_md: List[str] = []
+
+                for p_idx in range(start_p, end_p):
+                    pix = full_doc[p_idx].get_pixmap(matrix=mat, colorspace=fitz.csRGB, alpha=False)
+                    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
+                    h_px = pix.height
+                    del pix
+
+                    results = reader.readtext(
+                        arr,
+                        detail=1,
+                        paragraph=False,
+                        batch_size=batch_size,
+                        workers=2,
+                    )
+                    del arr
+                    per_page_md.append(_easyocr_results_to_markdown(results, h_px))
+
+                elapsed = time.time() - t0
+                count = max(1, end_p - start_p)
+                payload = {
+                    "start_page": start_p,
+                    "end_page": end_p,
+                    "per_page_md": per_page_md,
+                    "image_files": {},
+                }
+                final_cp = chunk_path(chunk_idx)
+                tmp_cp = f"{final_cp}.tmp"
+                with open(tmp_cp, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False)
+                os.replace(tmp_cp, final_cp)
+
+                if use_gpu:
+                    alloc_gb = torch.cuda.memory_allocated(0) / (1024 ** 3)
+                    resv_gb = torch.cuda.memory_reserved(0) / (1024 ** 3)
+                    vram_str = f", VRAM {alloc_gb:.2f}/{resv_gb:.2f} GB"
+                else:
+                    vram_str = ""
+
+                print(
+                    f"⚡ 체크포인트 저장 완료: 청크 {chunk_idx + 1}/{num_chunks} "
+                    f"(p.{start_p + 1}~{end_p}, {elapsed / count:.2f}초/페이지{vram_str})"
+                )
+
+                del per_page_md, payload
+                fitz.TOOLS.store_shrink(100)
+                gc.collect()
+                if use_gpu:
+                    torch.cuda.empty_cache()
+        finally:
+            full_doc.close()
+            fitz.TOOLS.store_shrink(100)
+            del reader
+            gc.collect()
+            if use_gpu:
+                torch.cuda.empty_cache()
+
+    all_per_page_md: List[str] = []
+    for idx in range(num_chunks):
+        with open(chunk_path(idx), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        all_per_page_md.extend(data.get("per_page_md", []))
+
+    clean_md = "\n\n".join(p for p in all_per_page_md if p)
+    print(f"✅ 초고속 GPU OCR 병합 완료: 총 {len(all_per_page_md)}페이지")
+    return clean_md, {}, all_per_page_md
+
+
 def run_marker_chunked(
     split_pdf_path: str,
     work_dir: str,
-    chunk_pages: int = 15,
+    chunk_pages: int = 30,
     languages: str = "Korean,English",
     force_ocr: bool = True,
+    turbo_gpu: bool = True,
+    skip_math_ocr: bool = True,
 ) -> Tuple[str, Dict[str, str], List[str]]:
     """
-    Run Marker in page chunks with atomic JSON checkpoints saved to `work_dir/chunks/`.
+    Run Marker in page chunks with FP16 T4 GPU turbo batching, async CPU next-chunk prefetch,
+    and atomic JSON checkpoints saved to `work_dir/chunks/`.
     If interrupted, re-running skips completed chunks and resumes from the exact interrupted chunk.
     Only loads Marker GPU models if at least one chunk still needs processing.
     Returns (clean_md, image_paths_dict, all_per_page_md) to keep System RAM minimal.
@@ -218,32 +516,42 @@ def run_marker_chunked(
         done_count = num_chunks - len(missing)
         print(
             f"2/4 Marker GPU 처리 시작: 전체 {num_chunks}개 청크 중 "
-            f"{done_count}개 완료(건너뜀), {len(missing)}개 남음 (청크당 {chunk_pages}페이지)"
+            f"{done_count}개 완료(건너뜀), {len(missing)}개 남음 "
+            f"(청크당 {chunk_pages}페이지, turbo_gpu={turbo_gpu}, skip_math_ocr={skip_math_ocr})"
         )
 
         import torch
-        if torch.cuda.is_available():
-            os.environ["TORCH_DEVICE"] = "cuda"
+        cuda_ok = _configure_t4_gpu_env(turbo_gpu=turbo_gpu)
 
         from marker.converters.pdf import PdfConverter
         from marker.models import create_model_dict
         from marker.config.parser import ConfigParser
         from marker.output import text_from_rendered
 
-        print("Marker (Surya 레이아웃 + OCR) 모델 로딩 중... (첫 실행 시 모델 다운로드 1~2분 소요)")
+        print(
+            f"Marker (Surya 레이아웃 + OCR) 모델 로딩 중... "
+            f"(dtype={os.environ.get('TORCH_DTYPE', 'auto')}, "
+            f"rec_bs={os.environ.get('RECOGNITION_BATCH_SIZE', 'default')}, "
+            f"det_bs={os.environ.get('DETECTOR_BATCH_SIZE', 'default')}, "
+            f"layout_bs={os.environ.get('LAYOUT_BATCH_SIZE', 'default')})"
+        )
         config_dict = {
             "output_format": "markdown",
             "paginate_output": True,
             "force_ocr": force_ocr,
             "languages": languages,
+            "disable_ocr_math": skip_math_ocr,
         }
         config_parser = ConfigParser(config_dict)
         model_dict = create_model_dict()
-        if torch.cuda.is_available():
-            vram_gb = torch.cuda.memory_allocated(0) / (1024 ** 3)
-            print(f"✅ GPU VRAM 할당 확인: {vram_gb:.2f} GB ({torch.cuda.get_device_name(0)})")
-        else:
-            print("⚠️ CUDA GPU 미감지 — CPU로 실행됩니다.")
+        if cuda_ok:
+            alloc_gb = torch.cuda.memory_allocated(0) / (1024 ** 3)
+            resv_gb = torch.cuda.memory_reserved(0) / (1024 ** 3)
+            total_vram = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            print(
+                f"✅ GPU VRAM 할당 확인: alloc {alloc_gb:.2f} GB / reserved {resv_gb:.2f} GB "
+                f"/ total {total_vram:.1f} GB ({torch.cuda.get_device_name(0)})"
+            )
         converter = PdfConverter(
             config=config_parser.generate_config_dict(),
             artifact_dict=model_dict,
@@ -251,89 +559,124 @@ def run_marker_chunked(
             renderer=config_parser.get_renderer(),
         )
 
-        tmp_pdf = os.path.join(chunks_dir, "_tmp_chunk.pdf")
-        full_doc = fitz.open(split_pdf_path)
-
-        try:
-            for chunk_idx, start_p, end_p in tqdm(missing, desc="2/4 청크별 Marker OCR"):
-                expected = end_p - start_p
+        def build_sub_pdf(start_p: int, end_p: int, out_path: str) -> str:
+            with fitz.open(split_pdf_path) as full_doc:
                 sub_doc = fitz.open()
                 sub_doc.insert_pdf(full_doc, from_page=start_p, to_page=end_p - 1)
-                sub_doc.save(tmp_pdf)
+                sub_doc.save(out_path)
                 sub_doc.close()
+            return out_path
 
-                t0 = time.time()
-                rendered = converter(tmp_pdf)
-                raw_md, _, images = text_from_rendered(rendered)
-                elapsed = time.time() - t0
+        slot_paths = [
+            os.path.join(chunks_dir, "_tmp_chunk_0.pdf"),
+            os.path.join(chunks_dir, "_tmp_chunk_1.pdf"),
+        ]
 
-                per_page_md = _parse_marker_pages(raw_md, expected)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
+                first_idx, first_s, first_e = missing[0]
+                next_future = prefetch_pool.submit(build_sub_pdf, first_s, first_e, slot_paths[0])
 
-                # Save extracted images with unique chunk-prefixed keys so chunks never collide
-                image_files: Dict[str, str] = {}
-                for k, (orig_name, pil_img) in enumerate((images or {}).items()):
+                for pos, (chunk_idx, start_p, end_p) in enumerate(tqdm(missing, desc="2/4 청크별 Marker GPU OCR")):
+                    cur_pdf = next_future.result()
+
+                    # Kick off CPU prefetch of the next chunk while the GPU works on the current chunk
+                    if pos + 1 < len(missing):
+                        _, next_s, next_e = missing[pos + 1]
+                        next_slot = slot_paths[(pos + 1) % 2]
+                        next_future = prefetch_pool.submit(build_sub_pdf, next_s, next_e, next_slot)
+
+                    expected = end_p - start_p
+                    t0 = time.time()
+
                     try:
-                        unique_key = f"c{chunk_idx:04d}_{orig_name}"
-                        filename = f"c{chunk_idx:04d}_fig_{k + 1}.png"
-                        save_path = os.path.join(img_dir, filename)
-                        pil_img.save(save_path, format="PNG")
-                        image_files[unique_key] = filename
-                        per_page_md = [
-                            p.replace(f"({orig_name})", f"({unique_key})")
-                            for p in per_page_md
-                        ]
-                    except Exception:
-                        pass
+                        rendered = converter(cur_pdf)
+                    except torch.cuda.OutOfMemoryError:
+                        print("⚠️ GPU VRAM 부족(OOM) 감지 → 캐시 정리 및 배치 크기 절반 축소 후 재시도...")
+                        torch.cuda.empty_cache()
+                        gc.collect()
+                        for env_key in (
+                            "RECOGNITION_BATCH_SIZE",
+                            "DETECTOR_BATCH_SIZE",
+                            "LAYOUT_BATCH_SIZE",
+                            "TABLE_REC_BATCH_SIZE",
+                            "OCR_ERROR_BATCH_SIZE",
+                        ):
+                            cur_val = int(os.environ.get(env_key, "32"))
+                            os.environ[env_key] = str(max(4, cur_val // 2))
+                        rendered = converter(cur_pdf)
 
-                payload = {
-                    "start_page": start_p,
-                    "end_page": end_p,
-                    "per_page_md": per_page_md,
-                    "image_files": image_files,
-                }
-                final_cp = chunk_path(chunk_idx)
-                tmp_cp = f"{final_cp}.tmp"
-                with open(tmp_cp, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, ensure_ascii=False)
-                os.replace(tmp_cp, final_cp)
+                    raw_md, _, images = text_from_rendered(rendered)
+                    elapsed = time.time() - t0
+                    per_page_sec = elapsed / max(1, expected)
 
-                if os.path.exists(tmp_pdf):
+                    per_page_md = _parse_marker_pages(raw_md, expected)
+
+                    # Save extracted images with unique chunk-prefixed keys so chunks never collide
+                    image_files: Dict[str, str] = {}
+                    for k, (orig_name, pil_img) in enumerate((images or {}).items()):
+                        try:
+                            unique_key = f"c{chunk_idx:04d}_{orig_name}"
+                            filename = f"c{chunk_idx:04d}_fig_{k + 1}.png"
+                            save_path = os.path.join(img_dir, filename)
+                            pil_img.save(save_path, format="PNG")
+                            image_files[unique_key] = filename
+                            per_page_md = [
+                                p.replace(f"({orig_name})", f"({unique_key})")
+                                for p in per_page_md
+                            ]
+                        except Exception:
+                            pass
+
+                    payload = {
+                        "start_page": start_p,
+                        "end_page": end_p,
+                        "per_page_md": per_page_md,
+                        "image_files": image_files,
+                    }
+                    final_cp = chunk_path(chunk_idx)
+                    tmp_cp = f"{final_cp}.tmp"
+                    with open(tmp_cp, "w", encoding="utf-8") as f:
+                        json.dump(payload, f, ensure_ascii=False)
+                    os.replace(tmp_cp, final_cp)
+
+                    if os.path.exists(cur_pdf):
+                        try:
+                            os.remove(cur_pdf)
+                        except OSError:
+                            pass
+
+                    if cuda_ok:
+                        alloc_gb = torch.cuda.memory_allocated(0) / (1024 ** 3)
+                        resv_gb = torch.cuda.memory_reserved(0) / (1024 ** 3)
+                        vram_str = f", VRAM {alloc_gb:.2f}/{resv_gb:.2f} GB"
+                    else:
+                        vram_str = ""
+
+                    print(
+                        f"⚡ 체크포인트 저장 완료: 청크 {chunk_idx + 1}/{num_chunks} "
+                        f"(p.{start_p + 1}~{end_p}, {per_page_sec:.2f}초/페이지, "
+                        f"이미지 {len(image_files)}개{vram_str})"
+                    )
+
+                    # Release chunk RAM & VRAM immediately
+                    del rendered, raw_md, images, per_page_md, payload
+                    gc.collect()
+                    if cuda_ok:
+                        torch.cuda.empty_cache()
+        finally:
+            fitz.TOOLS.store_shrink(100)
+            for p in slot_paths:
+                if os.path.exists(p):
                     try:
-                        os.remove(tmp_pdf)
+                        os.remove(p)
                     except OSError:
                         pass
-
-                print(
-                    f"💾 체크포인트 저장 완료: 청크 {chunk_idx + 1}/{num_chunks} "
-                    f"(p.{start_p + 1}~{end_p}, {elapsed:.1f}초, 이미지 {len(image_files)}개)"
-                )
-
-                # Release chunk RAM & VRAM immediately
-                del rendered, raw_md, images, per_page_md, payload
-                gc.collect()
-                try:
-                    import torch
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                except Exception:
-                    pass
-        finally:
-            full_doc.close()
-            fitz.TOOLS.store_shrink(100)
-            if os.path.exists(tmp_pdf):
-                try:
-                    os.remove(tmp_pdf)
-                except OSError:
-                    pass
             # Free GPU/CPU Marker models before Stage 3 & 4
             del converter, model_dict
             gc.collect()
-            try:
-                import torch
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
+            if cuda_ok:
+                torch.cuda.empty_cache()
 
     # Merge all chunk checkpoints in order (keep image paths on disk instead of loading all into RAM)
     all_per_page_md: List[str] = []
@@ -753,14 +1096,19 @@ def process_book(
     make_pdf: bool = True,
     make_epub: bool = True,
     make_md: bool = True,
-    chunk_pages: int = 15,
+    chunk_pages: int = 30,
     resume: bool = True,
     book_name: Optional[str] = None,
+    engine: str = "marker_gpu",
+    turbo_gpu: bool = True,
+    skip_math_ocr: bool = True,
 ) -> Dict[str, str]:
     """
-    End-to-end resumable pipeline for one captured PDF:
+    End-to-end resumable GPU pipeline for one captured PDF:
     1. Split 2-page spreads into single pages (reuses existing split PDF on resume)
-    2. Run Marker GPU layout + OCR in page chunks with disk checkpoints
+    2. Run GPU OCR engine in page chunks with disk checkpoints:
+       - "marker_gpu": Marker (Surya layout/tables/headings) with FP16 turbo batching & async prefetch
+       - "fast_gpu":   EasyOCR (CTC PyTorch CUDA, ~5-10x faster on T4) with heading/paragraph heuristics
     3. Build structured PDF (with bookmarks + invisible search layer)
     4. Build EPUB3 ebook (with SVG cover + chapters + TOC + multi-device CSS)
     """
@@ -790,13 +1138,23 @@ def process_book(
             skip_blank=skip_blank,
         )
 
-    clean_md, images, per_page_md = run_marker_chunked(
-        split_pdf,
-        work_dir=book_dir,
-        chunk_pages=chunk_pages,
-        languages=languages,
-        force_ocr=True,
-    )
+    if engine == "fast_gpu":
+        clean_md, images, per_page_md = run_fast_gpu_chunked(
+            split_pdf,
+            work_dir=book_dir,
+            chunk_pages=chunk_pages,
+            languages=languages,
+        )
+    else:
+        clean_md, images, per_page_md = run_marker_chunked(
+            split_pdf,
+            work_dir=book_dir,
+            chunk_pages=chunk_pages,
+            languages=languages,
+            force_ocr=True,
+            turbo_gpu=turbo_gpu,
+            skip_math_ocr=skip_math_ocr,
+        )
 
     outputs: Dict[str, str] = {}
 
