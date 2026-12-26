@@ -52,10 +52,18 @@ def _find_gutter_x(gray: np.ndarray, min_ratio: float = 0.44, max_ratio: float =
     return x_start + best_rel
 
 
-def _is_blank_page(gray: np.ndarray, ink_delta: float = 18.0, min_ink_ratio: float = 0.004) -> bool:
-    """Return True if the page is almost entirely uniform background (e.g. empty half of a cover spread)."""
-    bg = float(np.median(gray))
-    ink_ratio = float((np.abs(gray.astype(np.float32) - bg) > ink_delta).mean())
+def _is_blank_page(gray: np.ndarray, ink_delta: float = 18.0, min_ink_ratio: float = 0.006) -> bool:
+    """
+    Return True if the page content area is almost entirely uniform background.
+    Crops outer viewer chrome margins (top 8%, bottom 11%, left 4%, right 4%) so e-book
+    viewer progress footers (e.g. 'i 7% / 3 ...') or isolated page numbers don't fool blank detection.
+    """
+    h, w = gray.shape
+    y0, y1 = int(h * 0.08), max(int(h * 0.08) + 1, int(h * 0.89))
+    x0, x1 = int(w * 0.04), max(int(w * 0.04) + 1, int(w * 0.96))
+    inner = gray[y0:y1, x0:x1]
+    bg = float(np.median(inner))
+    ink_ratio = float((np.abs(inner.astype(np.float32) - bg) > ink_delta).mean())
     return ink_ratio < min_ink_ratio
 
 
@@ -70,7 +78,8 @@ def split_spread_pdf(
 ) -> Tuple[str, int]:
     """
     Split 2-page horizontal spreads (left/right) into clean single pages with low RAM usage.
-    Uses a tiny low-res pass (40 DPI) to locate the gutter, saves cropped halves as compact JPEG,
+    Uses a tiny low-res pass (40 DPI) to locate the gutter, drops blank/transition white pages
+    instead of keeping landscape blank spreads, saves cropped halves as compact JPEG,
     and periodically shrinks PyMuPDF's internal pixmap store to prevent Colab 12GB OOM crashes.
     Returns (output_pdf_path, total_single_pages).
     """
@@ -79,6 +88,7 @@ def split_spread_pdf(
     zoom = render_dpi / 72.0
     mat = fitz.Matrix(zoom, zoom)
     gutter_mat = fitz.Matrix(40.0 / 72.0, 40.0 / 72.0)
+    dropped_blanks = 0
 
     for idx in tqdm(range(len(src)), desc="1/4 양면 → 단면 분할 중"):
         page = src[idx]
@@ -91,6 +101,14 @@ def split_spread_pdf(
         )
 
         if not should_split:
+            if skip_blank:
+                g_pix = page.get_pixmap(matrix=gutter_mat, colorspace=fitz.csGRAY, alpha=False)
+                g_arr = np.frombuffer(g_pix.samples, dtype=np.uint8).reshape(g_pix.height, g_pix.width)
+                is_blank = _is_blank_page(g_arr)
+                del g_pix, g_arr
+                if is_blank:
+                    dropped_blanks += 1
+                    continue
             out.insert_pdf(src, from_page=idx, to_page=idx)
             continue
 
@@ -104,8 +122,13 @@ def split_spread_pdf(
         del g_pix, g_arr
 
         if left_blank and right_blank:
-            out.insert_pdf(src, from_page=idx, to_page=idx)
+            # Drop completely blank/transition spread instead of inserting a landscape white page
+            dropped_blanks += 2
             continue
+        if left_blank:
+            dropped_blanks += 1
+        if right_blank:
+            dropped_blanks += 1
 
         # Render full spread once at target DPI and encode kept halves as compact JPEG
         pix = page.get_pixmap(matrix=mat, colorspace=fitz.csRGB, alpha=False)
@@ -145,7 +168,7 @@ def split_spread_pdf(
     src.close()
     fitz.TOOLS.store_shrink(100)
     gc.collect()
-    print(f"✅ 단면 분할 완료: {total_pages}페이지 ({output_pdf_path})")
+    print(f"✅ 단면 분할 완료: {total_pages}페이지 (빈 페이지 {dropped_blanks}장 제거, {output_pdf_path})")
     return output_pdf_path, total_pages
 
 
@@ -789,46 +812,207 @@ def _strip_markdown_for_search(md_text: str) -> str:
     return text.strip()
 
 
+_KO_PARTICLE_START_RE = re.compile(
+    r"^(고|며|면|서|지만|는데|은데|는데도|니다|습니다|ㅂ니다|신다|한다|된다|이다|었다|았다|였다|은|는|이|가|을|를|의|에|에서|에게|로|으로|와|과|도|만|까지|부터|처럼|보다|라고|다고|다고도|이며|이고)"
+)
+_VIEWER_FOOTER_RE = re.compile(r"^\s*[ⓘiI1l]?\s*\d{1,3}\s*%\s*/.*$")
+_STANDALONE_PAGENUM_RE = re.compile(r"^\s*[-·|/\[\]()\d\s]{1,10}\s*$")
+_SENTENCE_END_RE = re.compile(r'[.?!…"\'”’)\]:;]\s*$')
+_HANGUL_END_RE = re.compile(r"[가-힣]$")
+_HANGUL_START_RE = re.compile(r"^[가-힣]")
+
+
+def _join_korean_seam(prev_text: str, next_text: str, kiwi=None) -> str:
+    """
+    Join two wrapped lines naturally:
+    - Fixes English hyphenation ('word-' + 'next' -> 'wordnext')
+    - Uses kiwipiepy morphological spacing at the Korean seam so split words rejoin
+      ('사랑한다' + '고' -> '사랑한다고') while distinct words stay spaced
+      ('하나님을' + '사랑한다' -> '하나님을 사랑한다').
+    """
+    prev_text = prev_text.rstrip()
+    next_text = next_text.lstrip()
+    if not prev_text:
+        return next_text
+    if not next_text:
+        return prev_text
+
+    # English hyphenation across line break
+    if prev_text.endswith("-") and len(prev_text) >= 2 and prev_text[-2].isalpha() and next_text[0].isalpha():
+        return prev_text[:-1] + next_text
+
+    # Both sides are Hangul -> inspect the boundary tokens carefully
+    if _HANGUL_END_RE.search(prev_text) and _HANGUL_START_RE.search(next_text):
+        prev_parts = prev_text.rsplit(None, 1)
+        next_parts = next_text.split(None, 1)
+        last_tok = prev_parts[-1]
+        first_tok = next_parts[0]
+        prev_head = prev_parts[0] + " " if len(prev_parts) > 1 else ""
+        next_tail = " " + next_parts[1] if len(next_parts) > 1 else ""
+
+        if kiwi is not None:
+            try:
+                fixed_seam = kiwi.space(last_tok + first_tok, reset_whitespace=True)
+                return f"{prev_head}{fixed_seam}{next_tail}"
+            except Exception:
+                pass
+
+        if _KO_PARTICLE_START_RE.match(first_tok):
+            return f"{prev_text}{next_text}"
+        return f"{prev_text} {next_text}"
+
+    return f"{prev_text} {next_text}"
+
+
+def _is_structural_md_line(line: str) -> bool:
+    s = line.lstrip()
+    return bool(
+        re.match(r"^(#{1,6}\s|>\s?|[-*+]\s|\d+[.)]\s|\||!\[|```|~~~)", s)
+    )
+
+
+def clean_korean_markdown(per_page_md: List[str], use_kiwi: bool = True) -> str:
+    """
+    Clean OCR Markdown across all pages for high-readability .md and .epub output:
+    - Removes e-book viewer progress/footer lines (e.g. 'i 7% / 3 ...') and standalone page numbers
+    - Preserves headings, blockquotes, lists, tables, code blocks, and images untouched
+    - Unwraps single line breaks inside body paragraphs using morphological Korean seam repair
+    - Joins sentences split across page boundaries seamlessly
+    - Optionally runs kiwi.space(reset_whitespace=False) to separate accidentally glued tokens
+    """
+    kiwi = None
+    if use_kiwi:
+        try:
+            from kiwipiepy import Kiwi
+            kiwi = Kiwi()
+            print("✨ kiwipiepy 한국어 형태소 띄어쓰기/줄바꿈 보정 활성화")
+        except Exception as exc:
+            print(f"ℹ️ kiwipiepy 미사용 (규칙 기반 보정으로 진행): {exc}")
+
+    # Collect ordered blocks: list of (kind, text) where kind in {"struct", "para"}
+    blocks: List[Tuple[str, str]] = []
+
+    for page_md in per_page_md:
+        if not page_md:
+            continue
+        lines = page_md.splitlines()
+        in_code = False
+        cur_para_lines: List[str] = []
+
+        def flush_para():
+            if not cur_para_lines:
+                return
+            merged = cur_para_lines[0].strip()
+            for nxt in cur_para_lines[1:]:
+                merged = _join_korean_seam(merged, nxt.strip(), kiwi=kiwi)
+            if merged:
+                blocks.append(("para", merged))
+            cur_para_lines.clear()
+
+        for raw_line in lines:
+            stripped = raw_line.strip()
+
+            if stripped.startswith(("```", "~~~")):
+                flush_para()
+                in_code = not in_code
+                blocks.append(("struct", raw_line))
+                continue
+
+            if in_code:
+                blocks.append(("struct", raw_line))
+                continue
+
+            if not stripped:
+                flush_para()
+                continue
+
+            # Filter viewer footer/progress bars & isolated page numbers
+            if _VIEWER_FOOTER_RE.match(stripped):
+                continue
+            if _STANDALONE_PAGENUM_RE.match(stripped) and not re.match(r"^\d+[.)]\s", stripped):
+                continue
+
+            if _is_structural_md_line(raw_line):
+                flush_para()
+                blocks.append(("struct", stripped))
+            else:
+                cur_para_lines.append(stripped)
+
+        flush_para()
+
+    # Merge paragraphs split mid-sentence across page boundaries
+    merged_blocks: List[Tuple[str, str]] = []
+    for kind, text in blocks:
+        if (
+            kind == "para"
+            and merged_blocks
+            and merged_blocks[-1][0] == "para"
+            and not _SENTENCE_END_RE.search(merged_blocks[-1][1])
+        ):
+            prev_text = merged_blocks[-1][1]
+            merged_blocks[-1] = ("para", _join_korean_seam(prev_text, text, kiwi=kiwi))
+        else:
+            merged_blocks.append((kind, text))
+
+    # Light spacing polish on body paragraphs (split glued OCR tokens without wrecking valid spaces)
+    final_parts: List[str] = []
+    for kind, text in merged_blocks:
+        if kind == "para" and kiwi is not None:
+            try:
+                text = kiwi.space(text, reset_whitespace=False)
+            except Exception:
+                pass
+        final_parts.append(text)
+
+    return "\n\n".join(p for p in final_parts if p.strip()).strip()
+
+
 def build_structured_pdf(
     split_pdf_path: str,
     per_page_md: List[str],
     output_pdf_path: str,
     book_title: str = "Structured Book",
+    embed_search_text: bool = False,
 ) -> Tuple[str, int]:
     """
-    Add PDF Table of Contents (bookmarks) + invisible searchable Korean text layer to the split PDF.
+    Build a clean single-page PDF with Table of Contents (bookmarks) from Marker/OCR headings.
+    By default (`embed_search_text=False`), NO misaligned invisible text layer is embedded so
+    Google Drive, Samsung Notes, GoodNotes, Preview, etc. run their own exact-coordinate OCR
+    automatically while keeping our generated PDF bookmarks intact!
     """
-    print("3/4 구조화 PDF (목차/북마크 + 검색 텍스트 레이어) 생성 중...")
+    print("3/4 구조화 PDF (단면 정리 + 좌측 목차/북마크) 생성 중...")
     doc = fitz.open(split_pdf_path)
-    font_path = find_korean_font()
-    font_name = "nanum" if font_path else "helv"
-
     toc = extract_toc_from_pages(per_page_md)
 
-    for idx in range(len(doc)):
-        page = doc[idx]
-        if idx >= len(per_page_md):
-            continue
-        plain = _strip_markdown_for_search(per_page_md[idx])
-        if not plain:
-            continue
-
-        if font_path:
-            page.insert_font(fontname=font_name, fontfile=font_path)
-
-        # Insert invisible searchable text cleanly inside the page bounds
-        margin = 18
-        rect = fitz.Rect(margin, margin, max(margin + 20, page.rect.width - margin), max(margin + 20, page.rect.height - margin))
-        try:
-            page.insert_textbox(
-                rect,
-                plain,
-                fontname=font_name,
-                fontsize=9,
-                render_mode=3,  # invisible, searchable & selectable
+    if embed_search_text:
+        font_path = find_korean_font()
+        font_name = "nanum" if font_path else "helv"
+        for idx in range(len(doc)):
+            page = doc[idx]
+            if idx >= len(per_page_md):
+                continue
+            plain = _strip_markdown_for_search(per_page_md[idx])
+            if not plain:
+                continue
+            if font_path:
+                page.insert_font(fontname=font_name, fontfile=font_path)
+            margin = 18
+            rect = fitz.Rect(
+                margin,
+                margin,
+                max(margin + 20, page.rect.width - margin),
+                max(margin + 20, page.rect.height - margin),
             )
-        except Exception:
-            pass
+            try:
+                page.insert_textbox(
+                    rect,
+                    plain,
+                    fontname=font_name,
+                    fontsize=9,
+                    render_mode=3,  # invisible, searchable & selectable
+                )
+            except Exception:
+                pass
 
     doc.set_metadata({"title": book_title, "creator": "Auto Capture -> Colab Marker Pipeline"})
     if toc:
@@ -838,7 +1022,8 @@ def build_structured_pdf(
     doc.close()
     fitz.TOOLS.store_shrink(100)
     gc.collect()
-    print(f"✅ 구조화 PDF 완료: {output_pdf_path} (북마크 {len(toc)}개)")
+    mode_label = "북마크 + 검색 텍스트 레이어" if embed_search_text else "북마크 전용 (Drive/삼성노트 자동 OCR 호환)"
+    print(f"✅ 구조화 PDF 완료: {output_pdf_path} ({mode_label}, 북마크 {len(toc)}개)")
     return output_pdf_path, len(toc)
 
 
@@ -1065,7 +1250,7 @@ def build_epub_from_markdown(
             "서문 / 앞부분" if i == 0 else f"섹션 {i + 1}"
         )
 
-        body_html = md_lib.markdown(sec, extensions=["tables", "fenced_code", "nl2br"])
+        body_html = md_lib.markdown(sec, extensions=["tables", "fenced_code"])
         chap_file = f"chap_{i + 1:03d}.xhtml"
         chap = epub.EpubHtml(title=chap_title, file_name=chap_file, lang=lang)
         chap.content = (
@@ -1156,6 +1341,9 @@ def process_book(
             skip_math_ocr=skip_math_ocr,
         )
 
+    if make_md or make_epub:
+        clean_md = clean_korean_markdown(per_page_md, use_kiwi=True)
+
     outputs: Dict[str, str] = {}
 
     if make_md:
@@ -1166,7 +1354,13 @@ def process_book(
 
     if make_pdf:
         pdf_path = os.path.join(book_dir, f"{base}_structured.pdf")
-        build_structured_pdf(split_pdf, per_page_md, pdf_path, book_title=base)
+        build_structured_pdf(
+            split_pdf,
+            per_page_md,
+            pdf_path,
+            book_title=base,
+            embed_search_text=False,
+        )
         outputs["pdf"] = pdf_path
 
     if make_epub:
