@@ -1,11 +1,13 @@
 const LEGACY_COLAB_URL = 'https://colab.research.google.com/';
 const DEFAULT_COLAB_URL = 'https://colab.research.google.com/github/wooseoklee91-dot/chrome-auto-ocr-pdf/blob/main/colab_ocr_pdf.ipynb';
+const LOCAL_STUDIO_URL = 'http://127.0.0.1:8765';
 
 const els = {
   totalPagesBadge: document.getElementById('totalPagesBadge'),
   sessionCountBadge: document.getElementById('sessionCountBadge'),
   sessionSelect: document.getElementById('sessionSelect'),
   filenameInput: document.getElementById('filenameInput'),
+  sendToLocalStudioBtn: document.getElementById('sendToLocalStudioBtn'),
   sendToColabBtn: document.getElementById('sendToColabBtn'),
   quickPdfBtn: document.getElementById('quickPdfBtn'),
   downloadNotebookBtn: document.getElementById('downloadNotebookBtn'),
@@ -70,6 +72,7 @@ function updateStats() {
   els.sessionCountBadge.textContent = `세션 ${sessionsList.length}개`;
   const hasPages = pages.length > 0;
   els.emptyState.classList.toggle('hidden', hasPages);
+  els.sendToLocalStudioBtn.disabled = !hasPages || isBusy;
   els.sendToColabBtn.disabled = !hasPages || isBusy;
   els.quickPdfBtn.disabled = !hasPages || isBusy;
   els.dedupeBtn.disabled = pages.length < 2 || isBusy;
@@ -191,45 +194,106 @@ async function loadPages() {
   renderGrid();
 }
 
+async function buildImagePdfBlob() {
+  setProgress('PDF 병합 중...', `0 / ${pages.length}`, 5, '캡처한 이미지를 단일 PDF로 묶고 있습니다...');
+  const doc = await PDFLib.PDFDocument.create();
+  const titleBase = getSafeFilename('').trim() || 'capture';
+  doc.setTitle(titleBase);
+
+  for (let i = 0; i < pages.length; i++) {
+    const p = pages[i];
+    const bytes = new Uint8Array(await p.imageBlob.arrayBuffer());
+    const embedded =
+      p.imageBlob.type === 'image/jpeg'
+        ? await doc.embedJpg(bytes)
+        : await doc.embedPng(bytes);
+    const page = doc.addPage([embedded.width, embedded.height]);
+    page.drawImage(embedded, {
+      x: 0,
+      y: 0,
+      width: embedded.width,
+      height: embedded.height,
+    });
+
+    if (i === pages.length - 1 || i % 5 === 0) {
+      setProgress(
+        'PDF 병합 중...',
+        `${i + 1} / ${pages.length}`,
+        Math.round(((i + 1) / pages.length) * 90),
+        `#${i + 1} 페이지 추가 완료`
+      );
+    }
+  }
+
+  const finalBytes = await doc.save();
+  return new Blob([finalBytes], { type: 'application/pdf' });
+}
+
+async function sendToLocalStudio() {
+  if (isBusy || pages.length === 0) return;
+  isBusy = true;
+  updateStats();
+
+  try {
+    const pdfBlob = await buildImagePdfBlob();
+    const filename = getSafeFilename('_image.pdf');
+
+    let serverUp = false;
+    try {
+      const ping = await fetch(`${LOCAL_STUDIO_URL}/api/health`, { method: 'GET' });
+      serverUp = ping.ok;
+    } catch (_) {
+      serverUp = false;
+    }
+
+    if (!serverUp) {
+      triggerDownload(pdfBlob, filename);
+      setProgress(
+        '로컬 Studio가 꺼져 있어 파일로 저장했습니다',
+        `${pages.length}장`,
+        100,
+        `바탕화면의 [Book OCR Studio] 아이콘을 더블클릭해 실행한 뒤, 방금 저장된 "${filename}" 파일을 끌어다 놓으세요.`
+      );
+      return;
+    }
+
+    setProgress('로컬 Studio로 전송 중...', `${pages.length}장`, 95, '내 PC 병렬 OCR 대기열에 추가하고 있습니다...');
+    const fd = new FormData();
+    fd.append('file', pdfBlob, filename);
+
+    const res = await fetch(`${LOCAL_STUDIO_URL}/api/upload`, {
+      method: 'POST',
+      body: fd,
+    });
+    if (!res.ok) {
+      throw new Error(`로컬 Studio 업로드 실패 (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    const bookUrl = `${LOCAL_STUDIO_URL}/?book=${encodeURIComponent(data.book_name || '')}`;
+    chrome.tabs.create({ url: bookUrl, active: true });
+    setProgress(
+      '로컬 Studio 전송 완료!',
+      `${pages.length}장`,
+      100,
+      `열린 Book OCR Studio 탭에서 실시간 변환 진행 상황과 목차 편집을 확인하세요.`
+    );
+  } catch (err) {
+    setProgress('오류 발생', '', 0, err && err.message ? err.message : String(err));
+  } finally {
+    isBusy = false;
+    updateStats();
+  }
+}
+
 async function buildAndDownloadImagePdf(openColabAfter = false) {
   if (isBusy || pages.length === 0) return;
   isBusy = true;
   updateStats();
 
   try {
-    setProgress('PDF 병합 중...', `0 / ${pages.length}`, 5, '캡처한 이미지를 단일 PDF로 묶고 있습니다...');
-    const doc = await PDFLib.PDFDocument.create();
-    const titleBase = getSafeFilename('').trim() || 'capture';
-    doc.setTitle(titleBase);
-
-    for (let i = 0; i < pages.length; i++) {
-      const p = pages[i];
-      const bytes = new Uint8Array(await p.imageBlob.arrayBuffer());
-      const embedded =
-        p.imageBlob.type === 'image/jpeg'
-          ? await doc.embedJpg(bytes)
-          : await doc.embedPng(bytes);
-      const page = doc.addPage([embedded.width, embedded.height]);
-      page.drawImage(embedded, {
-        x: 0,
-        y: 0,
-        width: embedded.width,
-        height: embedded.height,
-      });
-
-      if (i === pages.length - 1 || i % 5 === 0) {
-        setProgress(
-          'PDF 병합 중...',
-          `${i + 1} / ${pages.length}`,
-          Math.round(((i + 1) / pages.length) * 95),
-          `#${i + 1} 페이지 추가 완료`
-        );
-      }
-    }
-
-    const finalBytes = await doc.save();
+    const pdfBlob = await buildImagePdfBlob();
     const filename = getSafeFilename('_image.pdf');
-    triggerDownload(new Blob([finalBytes], { type: 'application/pdf' }), filename);
+    triggerDownload(pdfBlob, filename);
 
     if (openColabAfter) {
       const colabUrl = getTargetColabUrl();
@@ -341,6 +405,7 @@ async function downloadColabNotebook() {
   }
 }
 
+els.sendToLocalStudioBtn.addEventListener('click', sendToLocalStudio);
 els.sendToColabBtn.addEventListener('click', () => buildAndDownloadImagePdf(true));
 els.quickPdfBtn.addEventListener('click', () => buildAndDownloadImagePdf(false));
 els.downloadNotebookBtn.addEventListener('click', downloadColabNotebook);
