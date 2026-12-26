@@ -6,11 +6,12 @@ Hosted on GitHub and auto-pulled by colab_ocr_pdf.ipynb in Google Colab.
 import io
 import os
 import re
+import gc
 import json
 import time
 import glob
 import html
-from typing import List, Tuple, Dict, Optional
+from typing import Any, List, Tuple, Dict, Optional
 
 import numpy as np
 from PIL import Image
@@ -63,16 +64,20 @@ def split_spread_pdf(
     split_mode: str = "auto",   # "auto" | "always" | "never"
     aspect_threshold: float = 1.22,
     skip_blank: bool = True,
-    render_dpi: int = 180,
+    render_dpi: int = 150,
+    jpeg_quality: int = 88,
 ) -> Tuple[str, int]:
     """
-    Split 2-page horizontal spreads (left/right) into clean single pages.
+    Split 2-page horizontal spreads (left/right) into clean single pages with low RAM usage.
+    Uses a tiny low-res pass (40 DPI) to locate the gutter, saves cropped halves as compact JPEG,
+    and periodically shrinks PyMuPDF's internal pixmap store to prevent Colab 12GB OOM crashes.
     Returns (output_pdf_path, total_single_pages).
     """
     src = fitz.open(input_pdf_path)
     out = fitz.open()
     zoom = render_dpi / 72.0
     mat = fitz.Matrix(zoom, zoom)
+    gutter_mat = fitz.Matrix(40.0 / 72.0, 40.0 / 72.0)
 
     for idx in tqdm(range(len(src)), desc="1/4 양면 → 단면 분할 중"):
         page = src[idx]
@@ -88,38 +93,57 @@ def split_spread_pdf(
             out.insert_pdf(src, from_page=idx, to_page=idx)
             continue
 
-        # Render page to find exact center gutter
+        # Fast, ultra-low-RAM gutter & blank detection at 40 DPI
+        g_pix = page.get_pixmap(matrix=gutter_mat, colorspace=fitz.csGRAY, alpha=False)
+        g_arr = np.frombuffer(g_pix.samples, dtype=np.uint8).reshape(g_pix.height, g_pix.width)
+        gutter_x_small = _find_gutter_x(g_arr)
+        gutter_ratio = gutter_x_small / max(1.0, float(g_pix.width))
+        left_blank = skip_blank and _is_blank_page(g_arr[:, :gutter_x_small])
+        right_blank = skip_blank and _is_blank_page(g_arr[:, gutter_x_small:])
+        del g_pix, g_arr
+
+        if left_blank and right_blank:
+            out.insert_pdf(src, from_page=idx, to_page=idx)
+            continue
+
+        # Render full spread once at target DPI and encode kept halves as compact JPEG
         pix = page.get_pixmap(matrix=mat, colorspace=fitz.csRGB, alpha=False)
         img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-        gray = np.array(img.convert("L"))
-        gutter_x = _find_gutter_x(gray)
+        full_w, full_h = pix.width, pix.height
+        del pix
 
-        halves = [
-            (img.crop((0, 0, gutter_x, pix.height)), gray[:, :gutter_x]),
-            (img.crop((gutter_x, 0, pix.width, pix.height)), gray[:, gutter_x:]),
-        ]
+        gutter_x = int(round(full_w * gutter_ratio))
+        candidates = []
+        if not left_blank:
+            candidates.append((0, gutter_x))
+        if not right_blank:
+            candidates.append((gutter_x, full_w))
 
-        kept_any = False
-        for half_img, half_gray in halves:
-            if skip_blank and _is_blank_page(half_gray):
-                continue
-            kept_any = True
+        for x0, x1 in candidates:
+            half_img = img.crop((x0, 0, x1, full_h))
             buf = io.BytesIO()
-            half_img.save(buf, format="PNG", optimize=True)
-            png_bytes = buf.getvalue()
+            half_img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+            jpg_bytes = buf.getvalue()
             w_pt = half_img.width * 72.0 / render_dpi
             h_pt = half_img.height * 72.0 / render_dpi
             new_page = out.new_page(width=w_pt, height=h_pt)
-            new_page.insert_image(fitz.Rect(0, 0, w_pt, h_pt), stream=png_bytes)
+            new_page.insert_image(fitz.Rect(0, 0, w_pt, h_pt), stream=jpg_bytes)
+            del half_img, buf, jpg_bytes
 
-        # Fallback: if both halves were somehow judged blank, keep original page
-        if not kept_any:
-            out.insert_pdf(src, from_page=idx, to_page=idx)
+        del img
 
-    out.save(output_pdf_path, garbage=4, deflate=True)
+        # Periodically release PyMuPDF's internal image cache & Python garbage
+        if (idx + 1) % 10 == 0:
+            fitz.TOOLS.store_shrink(100)
+        if (idx + 1) % 25 == 0:
+            gc.collect()
+
+    out.save(output_pdf_path, garbage=3, deflate=True)
     total_pages = len(out)
     out.close()
     src.close()
+    fitz.TOOLS.store_shrink(100)
+    gc.collect()
     print(f"✅ 단면 분할 완료: {total_pages}페이지 ({output_pdf_path})")
     return output_pdf_path, total_pages
 
@@ -157,11 +181,12 @@ def run_marker_chunked(
     chunk_pages: int = 15,
     languages: str = "Korean,English",
     force_ocr: bool = True,
-) -> Tuple[str, Dict[str, Image.Image], List[str]]:
+) -> Tuple[str, Dict[str, str], List[str]]:
     """
     Run Marker in page chunks with atomic JSON checkpoints saved to `work_dir/chunks/`.
     If interrupted, re-running skips completed chunks and resumes from the exact interrupted chunk.
     Only loads Marker GPU models if at least one chunk still needs processing.
+    Returns (clean_md, image_paths_dict, all_per_page_md) to keep System RAM minimal.
     """
     chunk_pages = max(1, int(chunk_pages))
     chunks_dir = os.path.join(work_dir, "chunks")
@@ -273,17 +298,37 @@ def run_marker_chunked(
                     f"💾 체크포인트 저장 완료: 청크 {chunk_idx + 1}/{num_chunks} "
                     f"(p.{start_p + 1}~{end_p}, {elapsed:.1f}초, 이미지 {len(image_files)}개)"
                 )
+
+                # Release chunk RAM & VRAM immediately
+                del rendered, raw_md, images, per_page_md, payload
+                gc.collect()
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
         finally:
             full_doc.close()
+            fitz.TOOLS.store_shrink(100)
             if os.path.exists(tmp_pdf):
                 try:
                     os.remove(tmp_pdf)
                 except OSError:
                     pass
+            # Free GPU/CPU Marker models before Stage 3 & 4
+            del converter, model_dict
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
-    # Merge all chunk checkpoints in order
+    # Merge all chunk checkpoints in order (keep image paths on disk instead of loading all into RAM)
     all_per_page_md: List[str] = []
-    images_dict: Dict[str, Image.Image] = {}
+    image_paths: Dict[str, str] = {}
 
     for idx in range(num_chunks):
         with open(chunk_path(idx), "r", encoding="utf-8") as f:
@@ -292,15 +337,11 @@ def run_marker_chunked(
         for unique_key, filename in (data.get("image_files") or {}).items():
             full_img_path = os.path.join(img_dir, filename)
             if os.path.exists(full_img_path):
-                try:
-                    with Image.open(full_img_path) as im:
-                        images_dict[unique_key] = im.copy()
-                except Exception:
-                    pass
+                image_paths[unique_key] = full_img_path
 
     clean_md = "\n\n".join(p for p in all_per_page_md if p)
-    print(f"✅ 전체 청크 병합 완료: 총 {len(all_per_page_md)}페이지, 이미지 {len(images_dict)}개")
-    return clean_md, images_dict, all_per_page_md
+    print(f"✅ 전체 청크 병합 완료: 총 {len(all_per_page_md)}페이지, 이미지 {len(image_paths)}개")
+    return clean_md, image_paths, all_per_page_md
 
 
 def run_marker_gpu(
@@ -434,6 +475,8 @@ def build_structured_pdf(
 
     doc.save(output_pdf_path, garbage=4, deflate=True)
     doc.close()
+    fitz.TOOLS.store_shrink(100)
+    gc.collect()
     print(f"✅ 구조화 PDF 완료: {output_pdf_path} (북마크 {len(toc)}개)")
     return output_pdf_path, len(toc)
 
@@ -477,7 +520,7 @@ def _optimize_epub_image(
 
 def build_epub_from_markdown(
     clean_md: str,
-    images: Dict[str, Image.Image],
+    images: Dict[str, Any],
     split_pdf_path: str,
     output_epub_path: str,
     book_title: str = "Converted Book",
@@ -535,12 +578,16 @@ def build_epub_from_markdown(
     except Exception:
         cover_page = None
 
-    # Add extracted images into EPUB (optimized JPEG for fast E-ink page turns)
+    # Add extracted images into EPUB lazily from disk (optimized JPEG for fast E-ink page turns)
     img_name_map: Dict[str, str] = {}
-    for idx, (orig_name, pil_img) in enumerate(images.items()):
+    for idx, (orig_name, img_src) in enumerate(images.items()):
         try:
             safe_name = f"images/fig_{idx + 1}.jpg"
-            jpeg_bytes, _, _ = _optimize_epub_image(pil_img, max_width=1200, quality=85)
+            if isinstance(img_src, str):
+                with Image.open(img_src) as im:
+                    jpeg_bytes, _, _ = _optimize_epub_image(im, max_width=1200, quality=85)
+            else:
+                jpeg_bytes, _, _ = _optimize_epub_image(img_src, max_width=1200, quality=85)
             img_item = epub.EpubItem(
                 uid=f"img_{idx + 1}",
                 file_name=safe_name,
@@ -549,6 +596,7 @@ def build_epub_from_markdown(
             )
             book.add_item(img_item)
             img_name_map[orig_name] = safe_name
+            del jpeg_bytes
         except Exception:
             pass
 
