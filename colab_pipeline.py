@@ -221,6 +221,10 @@ def run_marker_chunked(
             f"{done_count}개 완료(건너뜀), {len(missing)}개 남음 (청크당 {chunk_pages}페이지)"
         )
 
+        import torch
+        if torch.cuda.is_available():
+            os.environ["TORCH_DEVICE"] = "cuda"
+
         from marker.converters.pdf import PdfConverter
         from marker.models import create_model_dict
         from marker.config.parser import ConfigParser
@@ -235,6 +239,11 @@ def run_marker_chunked(
         }
         config_parser = ConfigParser(config_dict)
         model_dict = create_model_dict()
+        if torch.cuda.is_available():
+            vram_gb = torch.cuda.memory_allocated(0) / (1024 ** 3)
+            print(f"✅ GPU VRAM 할당 확인: {vram_gb:.2f} GB ({torch.cuda.get_device_name(0)})")
+        else:
+            print("⚠️ CUDA GPU 미감지 — CPU로 실행됩니다.")
         converter = PdfConverter(
             config=config_parser.generate_config_dict(),
             artifact_dict=model_dict,
@@ -353,6 +362,10 @@ def run_marker_gpu(
     Run Marker (Surya layout + reading order + OCR) on GPU in a single pass.
     Returns (full_markdown, extracted_images_dict, per_page_markdown_list).
     """
+    import torch
+    if torch.cuda.is_available():
+        os.environ["TORCH_DEVICE"] = "cuda"
+
     from marker.converters.pdf import PdfConverter
     from marker.models import create_model_dict
     from marker.config.parser import ConfigParser
@@ -368,6 +381,11 @@ def run_marker_gpu(
     config_parser = ConfigParser(config_dict)
 
     model_dict = create_model_dict()
+    if torch.cuda.is_available():
+        vram_gb = torch.cuda.memory_allocated(0) / (1024 ** 3)
+        print(f"✅ GPU VRAM 할당 확인: {vram_gb:.2f} GB ({torch.cuda.get_device_name(0)})")
+    else:
+        print("⚠️ CUDA GPU 미감지 — CPU로 실행됩니다.")
     converter = PdfConverter(
         config=config_parser.generate_config_dict(),
         artifact_dict=model_dict,
