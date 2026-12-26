@@ -774,13 +774,82 @@ def run_marker_gpu(
     return clean_md, (images or {}), per_page_md
 
 
+_PART_LEVEL_RE = re.compile(
+    r"^(?:제\s*\d+\s*[부편권](?:[\s.\-:]|$)|Part\s+[IVX\d]+(?:[\s.\-:]|$)|(?:I{1,3}|IV|VI{0,3}|IX|X)[A-Z](?=[\s.\-:]|$)|(?:I{1,3}|IV|V|VI{0,3}|IX|X)\.\s+)",
+    re.IGNORECASE,
+)
+_ROMAN_SHORT_EXCLUDE_RE = re.compile(r"^(?:IN|IS|IF|IT|IP|IO|IX|VS|VI)\b")
+_FRONT_BACK_MATTER_RE = re.compile(
+    r"^(?:서문|서론|머리말|들어가는\s*말|추천사|프롤로그|결론|맺는말|에필로그|부록|참고문헌|감사의\s*글|주석|찾아보기|목차)(?:[\s.\-:]|$)"
+)
+_CHAPTER_LEVEL_RE = re.compile(
+    r"^(?:제\s*\d+\s*장|Chapter\s+\d+|\d+\s*장)(?:[\s.\-:]|$)",
+    re.IGNORECASE,
+)
+_DECIMAL_3_RE = re.compile(r"^\d+\.\d+\.\d+(?:[\s.\-:]|$)")
+_DECIMAL_2_RE = re.compile(r"^\d+\.\d+(?:[\s.\-:]|$)")
+_SUBITEM_3_RE = re.compile(r"^(?:\(\d+\)|[①-⑳]|[a-z]\)|[ㄱ-ㅎ]\.)\s*")
+_NUMBERED_SUB_RE = re.compile(r"^(?:\d+[\.\)]|[A-Z]\.|[가-하]\.|제\s*\d+\s*절)\s+")
+
+
+def _is_part_heading(title: str) -> bool:
+    t = title.strip()
+    if _ROMAN_SHORT_EXCLUDE_RE.match(t) and not re.match(r"^(?:VI)\.\s+", t):
+        return False
+    # For single-Roman + letter like IA, IB, IIA, IIB, IIC, IID require uppercase code
+    if re.match(r"^(?:I{1,3}|IV|VI{0,3}|IX|X)[A-Z](?:[\s.\-:]|$)", t):
+        return True
+    return bool(_PART_LEVEL_RE.match(t))
+
+
+def _infer_heading_level(title: str, md_level: int, has_part_level: bool) -> int:
+    """
+    Infer true book outline hierarchy (Level 1 / 2 / 3) from numbering patterns,
+    overriding flat Marker/OCR heading depths (e.g. 'IIB ...' -> 1, '1. ...' -> 2, '(1) ...' -> 3).
+    """
+    t = title.strip()
+    if _is_part_heading(t) or _FRONT_BACK_MATTER_RE.match(t):
+        return 1
+    if _CHAPTER_LEVEL_RE.match(t):
+        return 2 if has_part_level else 1
+    if _DECIMAL_3_RE.match(t) or _SUBITEM_3_RE.match(t):
+        return 3
+    if _DECIMAL_2_RE.match(t):
+        return 3 if has_part_level else 2
+    if _NUMBERED_SUB_RE.match(t):
+        return 2
+    if has_part_level:
+        return 2
+    return 1 if md_level <= 1 else 2
+
+
+def _normalize_heading_levels(raw_titles_and_md_levels: List[Tuple[str, int]]) -> List[int]:
+    """
+    Compute valid tree-nested heading levels (starts at 1, never jumps > +1) across a whole book.
+    """
+    has_part_level = any(_is_part_heading(title) for title, _ in raw_titles_and_md_levels)
+    levels: List[int] = []
+    prev_level = 0
+
+    for title, md_level in raw_titles_and_md_levels:
+        lvl = _infer_heading_level(title, md_level, has_part_level)
+        if not levels:
+            lvl = 1
+        elif lvl > prev_level + 1:
+            lvl = prev_level + 1
+        lvl = max(1, min(3, lvl))
+        levels.append(lvl)
+        prev_level = lvl
+
+    return levels
+
+
 def extract_toc_from_pages(per_page_md: List[str]) -> List[List]:
     """
-    Extract PDF bookmarks [level, title, page_1based] from per-page markdown headings.
+    Extract hierarchically nested PDF bookmarks [level, title, page_1based] from per-page markdown headings.
     """
-    toc: List[List] = []
     heading_re = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
-    prev_level = 0
+    raw_entries: List[Tuple[str, int, int]] = []
 
     for page_idx, page_text in enumerate(per_page_md):
         page_num = page_idx + 1
@@ -788,19 +857,17 @@ def extract_toc_from_pages(per_page_md: List[str]) -> List[List]:
             m = heading_re.match(line.strip())
             if not m:
                 continue
-            level = len(m.group(1))
+            md_level = len(m.group(1))
             title = re.sub(r"[*_`]+", "", m.group(2)).strip()
             if not title or len(title) < 2:
                 continue
-            # PyMuPDF requires TOC level to start at 1 and never jump by more than +1
-            if not toc:
-                level = 1
-            elif level > prev_level + 1:
-                level = prev_level + 1
-            toc.append([level, title[:120], page_num])
-            prev_level = level
+            raw_entries.append((title, md_level, page_num))
 
-    return toc
+    if not raw_entries:
+        return []
+
+    levels = _normalize_heading_levels([(t, ml) for t, ml, _ in raw_entries])
+    return [[lvl, title[:120], page_num] for (title, _, page_num), lvl in zip(raw_entries, levels)]
 
 
 def _strip_markdown_for_search(md_text: str) -> str:
@@ -953,6 +1020,25 @@ def clean_korean_markdown(per_page_md: List[str], use_kiwi: bool = True) -> str:
             merged_blocks[-1] = ("para", _join_korean_seam(prev_text, text, kiwi=kiwi))
         else:
             merged_blocks.append((kind, text))
+
+    # Normalize Markdown heading hierarchy (# / ## / ###) so .md and .epub match PDF bookmarks
+    heading_line_re = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
+    heading_indices: List[int] = []
+    heading_pairs: List[Tuple[str, int]] = []
+    for idx_b, (kind, text) in enumerate(merged_blocks):
+        if kind != "struct":
+            continue
+        mh = heading_line_re.match(text.strip())
+        if mh:
+            clean_title = re.sub(r"[*_`]+", "", mh.group(2)).strip()
+            if clean_title and len(clean_title) >= 2:
+                heading_indices.append(idx_b)
+                heading_pairs.append((clean_title, len(mh.group(1))))
+
+    if heading_pairs:
+        norm_levels = _normalize_heading_levels(heading_pairs)
+        for idx_b, lvl, (clean_title, _) in zip(heading_indices, norm_levels, heading_pairs):
+            merged_blocks[idx_b] = ("struct", f"{'#' * lvl} {clean_title}")
 
     # Light spacing polish on body paragraphs (split glued OCR tokens without wrecking valid spaces)
     final_parts: List[str] = []
@@ -1252,6 +1338,32 @@ def build_epub_from_markdown(
 
         body_html = md_lib.markdown(sec, extensions=["tables", "fenced_code"])
         chap_file = f"chap_{i + 1:03d}.xhtml"
+
+        # Assign anchor IDs to H2/H3 subheadings and build nested EPUB TOC entries
+        sub_links = []
+        sub_counter = 0
+
+        def _inject_sub_id(match):
+            nonlocal sub_counter
+            tag = match.group(1)
+            attrs = match.group(2) or ""
+            inner_html = match.group(3)
+            sub_counter += 1
+            anchor_id = f"sub_{sub_counter}"
+            plain_sub = html.unescape(re.sub(r"<[^>]+>", "", inner_html)).strip()
+            if plain_sub:
+                sub_links.append(
+                    epub.Link(f"{chap_file}#{anchor_id}", plain_sub[:120], f"chap_{i + 1}_{anchor_id}")
+                )
+            return f'<{tag} id="{anchor_id}"{attrs}>{inner_html}</{tag}>'
+
+        body_html = re.sub(
+            r"<(h[23])([^>]*)>(.*?)</\1>",
+            _inject_sub_id,
+            body_html,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+
         chap = epub.EpubHtml(title=chap_title, file_name=chap_file, lang=lang)
         chap.content = (
             f"<html><head><title>{html.escape(chap_title)}</title></head>"
@@ -1260,7 +1372,12 @@ def build_epub_from_markdown(
         chap.add_item(style_item)
         book.add_item(chap)
         chapters.append(chap)
-        toc_entries.append(epub.Link(chap_file, chap_title, f"chap_{i + 1}"))
+
+        chap_link = epub.Link(chap_file, chap_title, f"chap_{i + 1}")
+        if sub_links:
+            toc_entries.append((chap_link, sub_links))
+        else:
+            toc_entries.append(chap_link)
 
     book.toc = tuple(toc_entries)
     book.add_item(epub.EpubNcx())
