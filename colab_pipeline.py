@@ -278,7 +278,11 @@ def _map_lang_to_easyocr(languages: str) -> List[str]:
     return langs or ["ko", "en"]
 
 
-def _easyocr_results_to_markdown(results: list, page_height: int) -> str:
+def _easyocr_results_to_markdown(
+    results: list,
+    page_height: int,
+    return_meta: bool = False,
+):
     """
     Convert EasyOCR bounding boxes on a single page into structured Markdown:
     - Filters out top/bottom 6% running headers / isolated page numbers
@@ -287,7 +291,7 @@ def _easyocr_results_to_markdown(results: list, page_height: int) -> str:
     - Merges consecutive body lines into natural paragraphs
     """
     if not results:
-        return ""
+        return ("", []) if return_meta else ""
 
     items = []
     for bbox, text, conf in results:
@@ -309,7 +313,7 @@ def _easyocr_results_to_markdown(results: list, page_height: int) -> str:
         items.append({"x0": x0, "x1": x1, "y0": y0, "y1": y1, "yc": yc, "h": h, "text": txt})
 
     if not items:
-        return ""
+        return ("", []) if return_meta else ""
 
     # Sort top-to-bottom, then cluster into horizontal lines
     items.sort(key=lambda it: (it["yc"], it["x0"]))
@@ -348,12 +352,14 @@ def _easyocr_results_to_markdown(results: list, page_height: int) -> str:
             })
 
     if not line_rows:
-        return ""
+        return ("", []) if return_meta else ""
 
     median_h = float(np.median([r["h"] for r in line_rows]))
     blocks: List[str] = []
+    headings_meta: List[Dict[str, Any]] = []
     cur_para: List[str] = []
     prev_y1 = None
+    safe_page_h = max(1.0, float(page_height))
 
     def flush_para():
         if cur_para:
@@ -368,9 +374,19 @@ def _easyocr_results_to_markdown(results: list, page_height: int) -> str:
         if ratio >= 1.42 and len(txt) <= 80:
             flush_para()
             blocks.append(f"# {txt}")
+            headings_meta.append({
+                "title": txt,
+                "line_h_ratio": round(row["h"] / safe_page_h, 5),
+                "y_ratio": round(row["y0"] / safe_page_h, 4),
+            })
         elif ratio >= 1.20 and len(txt) <= 90:
             flush_para()
             blocks.append(f"## {txt}")
+            headings_meta.append({
+                "title": txt,
+                "line_h_ratio": round(row["h"] / safe_page_h, 5),
+                "y_ratio": round(row["y0"] / safe_page_h, 4),
+            })
         else:
             if prev_y1 is not None and gap > median_h * 1.45:
                 flush_para()
@@ -379,7 +395,88 @@ def _easyocr_results_to_markdown(results: list, page_height: int) -> str:
         prev_y1 = row["y1"]
 
     flush_para()
-    return "\n\n".join(blocks).strip()
+    md_text = "\n\n".join(blocks).strip()
+    return (md_text, headings_meta) if return_meta else md_text
+
+
+def _extract_marker_heading_meta(document) -> List[Dict[str, Any]]:
+    """
+    Extract visual layout metadata (title, normalized single-line height, y_ratio)
+    from Marker SectionHeader blocks before Markdown flattens font-size info.
+    """
+    meta: List[Dict[str, Any]] = []
+    try:
+        from marker.schema import BlockTypes
+        header_type = BlockTypes.SectionHeader
+    except Exception:
+        header_type = None
+
+    pages = getattr(document, "pages", None) or []
+    for page_offset, page in enumerate(pages):
+        page_poly = getattr(page, "polygon", None)
+        page_h = float(getattr(page_poly, "height", 0.0) or 0.0)
+        if page_h <= 0:
+            page_bbox = getattr(page_poly, "bbox", None) or getattr(page, "bbox", None)
+            if page_bbox and len(page_bbox) >= 4:
+                page_h = float(page_bbox[3] - page_bbox[1])
+        if page_h <= 0:
+            page_h = 1000.0
+
+        try:
+            blocks = (
+                page.contained_blocks(document, (header_type,))
+                if header_type is not None and hasattr(page, "contained_blocks")
+                else (getattr(page, "children", None) or [])
+            )
+        except Exception:
+            blocks = getattr(page, "children", None) or []
+
+        for block in blocks:
+            btype = getattr(block, "block_type", None)
+            if header_type is not None:
+                is_header = btype == header_type or str(btype).lower().endswith("sectionheader")
+            else:
+                is_header = "sectionheader" in str(btype).lower().replace("-", "").replace("_", "")
+            if not is_header:
+                continue
+
+            raw_title = ""
+            try:
+                if hasattr(block, "raw_text"):
+                    raw_title = block.raw_text(document) or ""
+            except Exception:
+                pass
+            if not raw_title:
+                raw_title = str(getattr(block, "text", "") or "")
+            raw_title = raw_title.strip()
+            if not raw_title:
+                continue
+
+            line_count = max(1, len([ln for ln in raw_title.splitlines() if ln.strip()]))
+            clean_title = re.sub(r"\s+", " ", raw_title).strip()
+            clean_title = re.sub(r"[*_`#]+", "", clean_title).strip()
+            if len(clean_title) < 2:
+                continue
+
+            poly = getattr(block, "polygon", None)
+            bbox = getattr(poly, "bbox", None) if poly is not None else getattr(block, "bbox", None)
+            if bbox and len(bbox) >= 4:
+                y0, y1 = float(bbox[1]), float(bbox[3])
+                bbox_h = max(1.0, y1 - y0)
+                line_h_ratio = (bbox_h / line_count) / page_h
+                y_ratio = max(0.0, min(1.0, y0 / page_h))
+            else:
+                line_h_ratio = 0.0
+                y_ratio = 0.5
+
+            meta.append({
+                "page_offset": page_offset,
+                "title": clean_title,
+                "line_h_ratio": round(line_h_ratio, 5),
+                "y_ratio": round(y_ratio, 4),
+            })
+
+    return meta
 
 
 def run_fast_gpu_chunked(
@@ -389,7 +486,7 @@ def run_fast_gpu_chunked(
     languages: str = "Korean,English",
     render_dpi: int = 160,
     batch_size: int = 32,
-) -> Tuple[str, Dict[str, str], List[str]]:
+) -> Tuple[str, Dict[str, str], List[str], List[Dict[str, Any]]]:
     """
     Ultra-fast CTC-based GPU OCR engine (EasyOCR on PyTorch CUDA).
     Runs ~5-10x faster than Marker on T4 GPU while inferring H1/H2 headings and paragraphs.
@@ -447,8 +544,9 @@ def run_fast_gpu_chunked(
             for chunk_idx, start_p, end_p in tqdm(missing, desc="2/4 초고속 GPU OCR 청크"):
                 t0 = time.time()
                 per_page_md: List[str] = []
+                headings_meta: List[Dict[str, Any]] = []
 
-                for p_idx in range(start_p, end_p):
+                for local_idx, p_idx in enumerate(range(start_p, end_p)):
                     pix = full_doc[p_idx].get_pixmap(matrix=mat, colorspace=fitz.csRGB, alpha=False)
                     arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
                     h_px = pix.height
@@ -462,7 +560,11 @@ def run_fast_gpu_chunked(
                         workers=2,
                     )
                     del arr
-                    per_page_md.append(_easyocr_results_to_markdown(results, h_px))
+                    page_md, page_h_meta = _easyocr_results_to_markdown(results, h_px, return_meta=True)
+                    per_page_md.append(page_md)
+                    for hm in page_h_meta:
+                        hm["page_offset"] = local_idx
+                        headings_meta.append(hm)
 
                 elapsed = time.time() - t0
                 count = max(1, end_p - start_p)
@@ -471,6 +573,7 @@ def run_fast_gpu_chunked(
                     "end_page": end_p,
                     "per_page_md": per_page_md,
                     "image_files": {},
+                    "headings_meta": headings_meta,
                 }
                 final_cp = chunk_path(chunk_idx)
                 tmp_cp = f"{final_cp}.tmp"
@@ -502,14 +605,20 @@ def run_fast_gpu_chunked(
                 torch.cuda.empty_cache()
 
     all_per_page_md: List[str] = []
+    all_headings_meta: List[Dict[str, Any]] = []
     for idx in range(num_chunks):
         with open(chunk_path(idx), "r", encoding="utf-8") as f:
             data = json.load(f)
+        start_p = int(data.get("start_page", 0))
         all_per_page_md.extend(data.get("per_page_md", []))
+        for hm in (data.get("headings_meta") or []):
+            entry = dict(hm)
+            entry["page_num"] = start_p + int(entry.get("page_offset", 0)) + 1
+            all_headings_meta.append(entry)
 
     clean_md = "\n\n".join(p for p in all_per_page_md if p)
     print(f"✅ 초고속 GPU OCR 병합 완료: 총 {len(all_per_page_md)}페이지")
-    return clean_md, {}, all_per_page_md
+    return clean_md, {}, all_per_page_md, all_headings_meta
 
 
 def run_marker_chunked(
@@ -520,7 +629,7 @@ def run_marker_chunked(
     force_ocr: bool = True,
     turbo_gpu: bool = True,
     skip_math_ocr: bool = True,
-) -> Tuple[str, Dict[str, str], List[str]]:
+) -> Tuple[str, Dict[str, str], List[str], List[Dict[str, Any]]]:
     """
     Run Marker in page chunks with FP16 T4 GPU balanced batching, glibc malloc_trim cleanup,
     and atomic JSON checkpoints saved to `work_dir/chunks/`.
@@ -618,8 +727,18 @@ def run_marker_chunked(
                 expected = end_p - start_p
                 t0 = time.time()
 
+                def _run_marker_once(pdf_path: str):
+                    try:
+                        doc_obj = converter.build_document(pdf_path)
+                        h_meta = _extract_marker_heading_meta(doc_obj)
+                        rend = converter.renderer(doc_obj)
+                        del doc_obj
+                        return rend, h_meta
+                    except AttributeError:
+                        return converter(pdf_path), []
+
                 try:
-                    rendered = converter(cur_pdf)
+                    rendered, headings_meta = _run_marker_once(cur_pdf)
                 except torch.cuda.OutOfMemoryError:
                     print("⚠️ GPU VRAM 부족(OOM) 감지 → 캐시 정리 및 배치 크기 절반 축소 후 재시도...")
                     torch.cuda.empty_cache()
@@ -633,7 +752,7 @@ def run_marker_chunked(
                     ):
                         cur_val = int(os.environ.get(env_key, "32"))
                         os.environ[env_key] = str(max(4, cur_val // 2))
-                    rendered = converter(cur_pdf)
+                    rendered, headings_meta = _run_marker_once(cur_pdf)
 
                 raw_md, _, images = text_from_rendered(rendered)
                 elapsed = time.time() - t0
@@ -662,6 +781,7 @@ def run_marker_chunked(
                     "end_page": end_p,
                     "per_page_md": per_page_md,
                     "image_files": image_files,
+                    "headings_meta": headings_meta,
                 }
                 final_cp = chunk_path(chunk_idx)
                 tmp_cp = f"{final_cp}.tmp"
@@ -709,12 +829,18 @@ def run_marker_chunked(
 
     # Merge all chunk checkpoints in order (keep image paths on disk instead of loading all into RAM)
     all_per_page_md: List[str] = []
+    all_headings_meta: List[Dict[str, Any]] = []
     image_paths: Dict[str, str] = {}
 
     for idx in range(num_chunks):
         with open(chunk_path(idx), "r", encoding="utf-8") as f:
             data = json.load(f)
+        start_p = int(data.get("start_page", 0))
         all_per_page_md.extend(data.get("per_page_md", []))
+        for hm in (data.get("headings_meta") or []):
+            entry = dict(hm)
+            entry["page_num"] = start_p + int(entry.get("page_offset", 0)) + 1
+            all_headings_meta.append(entry)
         for unique_key, filename in (data.get("image_files") or {}).items():
             full_img_path = os.path.join(img_dir, filename)
             if os.path.exists(full_img_path):
@@ -722,7 +848,7 @@ def run_marker_chunked(
 
     clean_md = "\n\n".join(p for p in all_per_page_md if p)
     print(f"✅ 전체 청크 병합 완료: 총 {len(all_per_page_md)}페이지, 이미지 {len(image_paths)}개")
-    return clean_md, image_paths, all_per_page_md
+    return clean_md, image_paths, all_per_page_md, all_headings_meta
 
 
 def run_marker_gpu(
@@ -850,15 +976,46 @@ def _normalize_heading_levels(raw_titles_and_md_levels: List[Tuple[str, int]]) -
     return levels
 
 
-def extract_toc_from_pages(per_page_md: List[str]) -> List[List]:
+def _enforce_toc_tree(levels: List[int]) -> List[int]:
+    """Ensure heading levels start at 1, stay within 1..3, and never jump > +1."""
+    out: List[int] = []
+    prev_level = 0
+    for raw_lvl in levels:
+        lvl = max(1, min(3, int(raw_lvl)))
+        if not out:
+            lvl = 1
+        elif lvl > prev_level + 1:
+            lvl = prev_level + 1
+        out.append(lvl)
+        prev_level = lvl
+    return out
+
+
+def _norm_title_key(text: str) -> str:
+    return re.sub(r"[\s\W_]+", "", (text or "").lower())
+
+
+def _collect_heading_entries(
+    per_page_md: List[str],
+    headings_meta: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
     """
-    Extract hierarchically nested PDF bookmarks [level, title, page_1based] from per-page markdown headings.
+    Collect all candidate headings from per-page Markdown and attach visual bbox metadata
+    (single-line height ratio & vertical page position) whenever available.
     """
     heading_re = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
-    raw_entries: List[Tuple[str, int, int]] = []
+    meta_by_page: Dict[int, List[Dict[str, Any]]] = {}
+    for hm in (headings_meta or []):
+        pnum = int(hm.get("page_num", 0))
+        if pnum > 0:
+            meta_by_page.setdefault(pnum, []).append(hm)
 
+    entries: List[Dict[str, Any]] = []
     for page_idx, page_text in enumerate(per_page_md):
         page_num = page_idx + 1
+        candidates = meta_by_page.get(page_num, [])
+        used_idx = set()
+
         for line in page_text.splitlines():
             m = heading_re.match(line.strip())
             if not m:
@@ -867,13 +1024,298 @@ def extract_toc_from_pages(per_page_md: List[str]) -> List[List]:
             title = re.sub(r"[*_`]+", "", m.group(2)).strip()
             if not title or len(title) < 2:
                 continue
-            raw_entries.append((title, md_level, page_num))
 
-    if not raw_entries:
+            tkey = _norm_title_key(title)
+            matched = None
+            for ci, cand in enumerate(candidates):
+                if ci in used_idx:
+                    continue
+                ckey = _norm_title_key(cand.get("title", ""))
+                if ckey and (ckey == tkey or ckey in tkey or tkey in ckey):
+                    matched = cand
+                    used_idx.add(ci)
+                    break
+
+            entries.append({
+                "id": len(entries),
+                "title": title,
+                "md_level": md_level,
+                "page_num": page_num,
+                "line_h_ratio": float(matched.get("line_h_ratio", 0.0)) if matched else 0.0,
+                "y_ratio": float(matched.get("y_ratio", 0.5)) if matched else 0.5,
+            })
+
+    return entries
+
+
+def _assign_visual_heading_levels(entries: List[Dict[str, Any]]) -> List[int]:
+    """
+    Stage 1 heading hierarchy: combine actual visual font-height clustering (bbox)
+    with numbering pattern rules so unnumbered chapter titles (e.g. '프랜시스 쉐퍼')
+    naturally sit above smaller subheadings (e.g. '밀려서 선 무대').
+    """
+    if not entries:
         return []
 
-    levels = _normalize_heading_levels([(t, ml) for t, ml, _ in raw_entries])
-    return [[lvl, title[:120], page_num] for (title, _, page_num), lvl in zip(raw_entries, levels)]
+    has_part_level = any(_is_part_heading(e["title"]) for e in entries)
+    valid_heights = sorted(e["line_h_ratio"] for e in entries if e.get("line_h_ratio", 0.0) > 0.0)
+    use_visual = len(valid_heights) >= 3
+
+    l1_thresh = None
+    l2_thresh = None
+    med_h = None
+    if use_visual:
+        med_h = valid_heights[len(valid_heights) // 2]
+        # Only cluster into tiers when there is meaningful font-size spread (>= 18%)
+        spread = (valid_heights[-1] - valid_heights[0]) / max(1e-5, valid_heights[0])
+        if spread >= 0.18:
+            # Top tier threshold: largest gap among upper half, or 1.22x median height
+            q70 = valid_heights[int(len(valid_heights) * 0.70)]
+            q30 = valid_heights[int(len(valid_heights) * 0.30)]
+            l1_thresh = max(q70, med_h * 1.18)
+            l2_thresh = min(q30, med_h * 0.90) if len(valid_heights) >= 8 else 0.0
+        else:
+            use_visual = False
+
+    raw_levels: List[int] = []
+    for e in entries:
+        t = e["title"].strip()
+        md_lvl = int(e.get("md_level", 2))
+        lh = float(e.get("line_h_ratio", 0.0))
+        yr = float(e.get("y_ratio", 0.5))
+
+        # Strong explicit numbering rules always take priority
+        if _is_part_heading(t) or _FRONT_BACK_MATTER_RE.match(t):
+            lvl = 1
+        elif _CHAPTER_LEVEL_RE.match(t):
+            lvl = 2 if has_part_level else 1
+        elif _DECIMAL_3_RE.match(t) or _SUBITEM_3_RE.match(t):
+            lvl = 3
+        elif _DECIMAL_2_RE.match(t):
+            lvl = 3 if has_part_level else 2
+        elif _NUMBERED_SUB_RE.match(t):
+            lvl = 2
+        elif use_visual and lh > 0.0:
+            # Unnumbered heading -> decide by actual printed font height + page position
+            if l1_thresh is not None and lh >= l1_thresh:
+                lvl = 1
+            elif med_h is not None and yr < 0.22 and lh >= med_h * 1.05 and len(t) <= 32:
+                lvl = 1
+            elif l2_thresh and lh < l2_thresh:
+                lvl = 3
+            else:
+                lvl = 2
+        else:
+            lvl = 2 if has_part_level else (1 if md_lvl <= 1 else 2)
+
+        raw_levels.append(lvl)
+
+    return _enforce_toc_tree(raw_levels)
+
+
+def _extract_json_array(text: str) -> Optional[list]:
+    """Safely extract the first JSON array from LLM output."""
+    if not text:
+        return None
+    start = text.find("[")
+    end = text.rfind("]")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(text[start : end + 1])
+        return parsed if isinstance(parsed, list) else None
+    except Exception:
+        return None
+
+
+def _build_toc_review_prompt(chunk_entries: List[Dict[str, Any]], chunk_levels: List[int]) -> str:
+    lines = []
+    for e, lvl in zip(chunk_entries, chunk_levels):
+        lh = float(e.get("line_h_ratio", 0.0))
+        h_str = f"h={lh * 100:.1f}%" if lh > 0 else "h=?"
+        pos_str = "top" if float(e.get("y_ratio", 0.5)) < 0.25 else "mid"
+        lines.append(f'{e["id"]} | p.{e["page_num"]} | {h_str} | {pos_str} | L{lvl} | {e["title"]}')
+
+    listing = "\n".join(lines)
+    return (
+        "당신은 한국어 도서 편집자입니다. 아래는 책에서 추출한 전체 제목 목록과 1차 계층(L1/L2/L3)입니다.\n"
+        "각 줄 형식: ID | 페이지 | 글자높이비율 | 페이지위치 | 1차수준 | 제목\n\n"
+        "작업:\n"
+        "1. 번호가 없더라도 책의 상식·문맥·글자높이비율·페이지위치를 종합해 상위 챕터(1) / 소제목(2) / 세부항목(3)을 판단하세요.\n"
+        "2. 예: '프랜시스 쉐퍼'(인물/대주제, 큰 글씨, 페이지 상단) -> level 1, 그 아래 이어지는 '밀려서 선 무대'(일화/소주제) -> level 2.\n"
+        "3. 첫 번째 항목은 level 1이어야 하며, 하위 수준은 직전보다 1단계 이상 건너뛰지 마세요(1->3 금지).\n"
+        "4. 반드시 아래 JSON 배열 형식만 출력하고 다른 설명은 쓰지 마세요:\n"
+        '[{"id": 0, "level": 1}, {"id": 1, "level": 2}]\n\n'
+        "제목 목록:\n"
+        f"{listing}"
+    )
+
+
+def review_toc_with_llm(
+    entries: List[Dict[str, Any]],
+    stage1_levels: List[int],
+    mode: str = "colab_gpu",
+    gemini_api_key: str = "",
+) -> List[int]:
+    """
+    Stage 2 heading hierarchy review: send only the compact heading list (not book images)
+    to an LLM once to fix common-sense nesting (e.g. '프랜시스 쉐퍼' -> '밀려서 선 무대').
+    Modes:
+      - "gemini"    : Single REST call to gemini-2.5-flash (requires GEMINI_API_KEY)
+      - "colab_gpu" : Local Qwen2.5-3B-Instruct on the freed T4 GPU (no API key, 100% free)
+      - "off"       : Keep Stage 1 visual+rule levels as-is
+    Always falls back cleanly to `stage1_levels` on any error.
+    """
+    if not entries or len(entries) <= 1:
+        return stage1_levels
+
+    eff_mode = (mode or "off").strip().lower()
+    if eff_mode == "off":
+        return stage1_levels
+
+    api_key = (gemini_api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
+    if eff_mode == "gemini" and not api_key:
+        print("ℹ️ GEMINI_API_KEY가 비어 있어 1차 시각적+규칙 계층 결과를 그대로 사용합니다.")
+        return stage1_levels
+
+    # Process in chunks of 160 headings so even huge books stay well within context limits
+    batch_size = 160
+    updated_levels = list(stage1_levels)
+
+    if eff_mode == "gemini" or (eff_mode == "auto" and api_key):
+        import urllib.request
+        print(f"🧠 2차 목차 검토 중 (Gemini API, 제목 {len(entries)}개)...")
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"gemini-2.5-flash:generateContent?key={api_key}"
+        )
+        try:
+            for start in range(0, len(entries), batch_size):
+                c_entries = entries[start : start + batch_size]
+                c_levels = updated_levels[start : start + batch_size]
+                prompt = _build_toc_review_prompt(c_entries, c_levels)
+                body = json.dumps({
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {
+                        "temperature": 0.1,
+                        "responseMimeType": "application/json",
+                    },
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                out_text = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                )
+                parsed = _extract_json_array(out_text)
+                if parsed:
+                    valid_ids = {e["id"] for e in c_entries}
+                    for item in parsed:
+                        if isinstance(item, dict) and item.get("id") in valid_ids:
+                            try:
+                                lv = int(item.get("level", updated_levels[item["id"]]))
+                                updated_levels[item["id"]] = max(1, min(3, lv))
+                            except Exception:
+                                pass
+            result = _enforce_toc_tree(updated_levels)
+            changed = sum(1 for a, b in zip(stage1_levels, result) if a != b)
+            print(f"✅ 2차 목차 검토 완료 (Gemini): {changed}개 제목 수준 조정됨")
+            return result
+        except Exception as exc:
+            print(f"⚠️ Gemini 목차 검토 실패 → 1차 결과 유지: {exc}")
+            return stage1_levels
+
+    if eff_mode == "colab_gpu":
+        print(f"🧠 2차 목차 검토 중 (Colab GPU · Qwen2.5-3B-Instruct, 제목 {len(entries)}개)...")
+        model = None
+        tokenizer = None
+        try:
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+
+            model_id = "Qwen/Qwen2.5-3B-Instruct"
+            tokenizer = AutoTokenizer.from_pretrained(model_id)
+            use_cuda = torch.cuda.is_available()
+            model = AutoModelForCausalLM.from_pretrained(
+                model_id,
+                torch_dtype=torch.float16 if use_cuda else torch.float32,
+                device_map="auto" if use_cuda else None,
+            )
+
+            for start in range(0, len(entries), batch_size):
+                c_entries = entries[start : start + batch_size]
+                c_levels = updated_levels[start : start + batch_size]
+                prompt = _build_toc_review_prompt(c_entries, c_levels)
+                messages = [{"role": "user", "content": prompt}]
+                text_in = tokenizer.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True
+                )
+                inputs = tokenizer([text_in], return_tensors="pt")
+                if use_cuda:
+                    inputs = {k: v.to(model.device) for k, v in inputs.items()}
+
+                with torch.no_grad():
+                    gen_ids = model.generate(
+                        **inputs,
+                        max_new_tokens=2048,
+                        do_sample=False,
+                    )
+                in_len = inputs["input_ids"].shape[1]
+                out_text = tokenizer.decode(gen_ids[0][in_len:], skip_special_tokens=True)
+                parsed = _extract_json_array(out_text)
+                if parsed:
+                    valid_ids = {e["id"] for e in c_entries}
+                    for item in parsed:
+                        if isinstance(item, dict) and item.get("id") in valid_ids:
+                            try:
+                                lv = int(item.get("level", updated_levels[item["id"]]))
+                                updated_levels[item["id"]] = max(1, min(3, lv))
+                            except Exception:
+                                pass
+
+            result = _enforce_toc_tree(updated_levels)
+            changed = sum(1 for a, b in zip(stage1_levels, result) if a != b)
+            print(f"✅ 2차 목차 검토 완료 (Qwen2.5-3B): {changed}개 제목 수준 조정됨")
+            return result
+        except Exception as exc:
+            print(f"⚠️ 로컬 LLM 목차 검토 실패 → 1차 결과 유지: {exc}")
+            return stage1_levels
+        finally:
+            if model is not None:
+                del model
+            if tokenizer is not None:
+                del tokenizer
+            _release_system_ram()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    return stage1_levels
+
+
+def extract_toc_from_pages(
+    per_page_md: List[str],
+    headings_meta: Optional[List[Dict[str, Any]]] = None,
+) -> List[List]:
+    """
+    Extract hierarchically nested PDF bookmarks [level, title, page_1based] from per-page markdown headings.
+    """
+    entries = _collect_heading_entries(per_page_md, headings_meta)
+    if not entries:
+        return []
+    levels = _assign_visual_heading_levels(entries)
+    return [[lvl, e["title"][:120], e["page_num"]] for e, lvl in zip(entries, levels)]
 
 
 def _strip_markdown_for_search(md_text: str) -> str:
@@ -944,7 +1386,11 @@ def _is_structural_md_line(line: str) -> bool:
     )
 
 
-def clean_korean_markdown(per_page_md: List[str], use_kiwi: bool = True) -> str:
+def clean_korean_markdown(
+    per_page_md: List[str],
+    use_kiwi: bool = True,
+    precomputed_heading_levels: Optional[List[int]] = None,
+) -> str:
     """
     Clean OCR Markdown across all pages for high-readability .md and .epub output:
     - Removes e-book viewer progress/footer lines (e.g. 'i 7% / 3 ...') and standalone page numbers
@@ -1042,7 +1488,10 @@ def clean_korean_markdown(per_page_md: List[str], use_kiwi: bool = True) -> str:
                 heading_pairs.append((clean_title, len(mh.group(1))))
 
     if heading_pairs:
-        norm_levels = _normalize_heading_levels(heading_pairs)
+        if precomputed_heading_levels and len(precomputed_heading_levels) == len(heading_pairs):
+            norm_levels = _enforce_toc_tree(precomputed_heading_levels)
+        else:
+            norm_levels = _normalize_heading_levels(heading_pairs)
         for idx_b, lvl, (clean_title, _) in zip(heading_indices, norm_levels, heading_pairs):
             merged_blocks[idx_b] = ("struct", f"{'#' * lvl} {clean_title}")
 
@@ -1069,6 +1518,7 @@ def build_structured_pdf(
     output_pdf_path: str,
     book_title: str = "Structured Book",
     embed_search_text: bool = False,
+    precomputed_toc: Optional[List[List]] = None,
 ) -> Tuple[str, int]:
     """
     Build a clean single-page PDF with Table of Contents (bookmarks) from Marker/OCR headings.
@@ -1078,7 +1528,7 @@ def build_structured_pdf(
     """
     print("3/4 구조화 PDF (단면 정리 + 좌측 목차/북마크) 생성 중...")
     doc = fitz.open(split_pdf_path)
-    toc = extract_toc_from_pages(per_page_md)
+    toc = precomputed_toc if precomputed_toc is not None else extract_toc_from_pages(per_page_md)
 
     if embed_search_text:
         font_path = find_korean_font()
@@ -1413,6 +1863,8 @@ def process_book(
     engine: str = "marker_gpu",
     turbo_gpu: bool = True,
     skip_math_ocr: bool = True,
+    toc_llm_review: str = "colab_gpu",
+    gemini_api_key: str = "",
 ) -> Dict[str, str]:
     """
     End-to-end resumable GPU pipeline for one captured PDF:
@@ -1450,14 +1902,14 @@ def process_book(
         )
 
     if engine == "fast_gpu":
-        clean_md, images, per_page_md = run_fast_gpu_chunked(
+        clean_md, images, per_page_md, headings_meta = run_fast_gpu_chunked(
             split_pdf,
             work_dir=book_dir,
             chunk_pages=chunk_pages,
             languages=languages,
         )
     else:
-        clean_md, images, per_page_md = run_marker_chunked(
+        clean_md, images, per_page_md, headings_meta = run_marker_chunked(
             split_pdf,
             work_dir=book_dir,
             chunk_pages=chunk_pages,
@@ -1467,8 +1919,26 @@ def process_book(
             skip_math_ocr=skip_math_ocr,
         )
 
+    # 2-stage heading hierarchy: Stage 1 (visual bbox height + rules) -> Stage 2 (LLM common-sense review)
+    heading_entries = _collect_heading_entries(per_page_md, headings_meta)
+    stage1_levels = _assign_visual_heading_levels(heading_entries)
+    final_levels = review_toc_with_llm(
+        heading_entries,
+        stage1_levels,
+        mode=toc_llm_review,
+        gemini_api_key=gemini_api_key,
+    )
+    final_toc = [
+        [lvl, e["title"][:120], e["page_num"]]
+        for e, lvl in zip(heading_entries, final_levels)
+    ]
+
     if make_md or make_epub:
-        clean_md = clean_korean_markdown(per_page_md, use_kiwi=True)
+        clean_md = clean_korean_markdown(
+            per_page_md,
+            use_kiwi=True,
+            precomputed_heading_levels=final_levels,
+        )
 
     outputs: Dict[str, str] = {}
 
@@ -1486,6 +1956,7 @@ def process_book(
             pdf_path,
             book_title=base,
             embed_search_text=False,
+            precomputed_toc=final_toc,
         )
         outputs["pdf"] = pdf_path
 
