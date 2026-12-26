@@ -6,6 +6,7 @@ Hosted on GitHub and auto-pulled by colab_ocr_pdf.ipynb in Google Colab.
 import io
 import os
 import re
+import json
 import time
 import glob
 import html
@@ -123,13 +124,192 @@ def split_spread_pdf(
     return output_pdf_path, total_pages
 
 
+def _parse_marker_pages(full_md: str, expected_pages: int) -> List[str]:
+    """
+    Parse Marker's paginated output into an exact-length list of per-page markdown strings.
+    Marker's paginate_output inserts markers like: \n\n{0}------------------------------------------------\n\n
+    """
+    page_marker_re = re.compile(r"\n*\{(\d+)\}-{10,}\n*")
+    matches = list(page_marker_re.finditer(full_md))
+
+    per_page_md: List[str] = []
+    if matches:
+        for i, m in enumerate(matches):
+            start = m.end()
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(full_md)
+            per_page_md.append(full_md[start:end].strip())
+    else:
+        per_page_md = [full_md.strip()]
+
+    if expected_pages > 0:
+        if len(per_page_md) < expected_pages:
+            per_page_md.extend([""] * (expected_pages - len(per_page_md)))
+        elif len(per_page_md) > expected_pages:
+            tail = "\n\n".join(p for p in per_page_md[expected_pages - 1:] if p)
+            per_page_md = per_page_md[: expected_pages - 1] + [tail]
+
+    return per_page_md
+
+
+def run_marker_chunked(
+    split_pdf_path: str,
+    work_dir: str,
+    chunk_pages: int = 15,
+    languages: str = "Korean,English",
+    force_ocr: bool = True,
+) -> Tuple[str, Dict[str, Image.Image], List[str]]:
+    """
+    Run Marker in page chunks with atomic JSON checkpoints saved to `work_dir/chunks/`.
+    If interrupted, re-running skips completed chunks and resumes from the exact interrupted chunk.
+    Only loads Marker GPU models if at least one chunk still needs processing.
+    """
+    chunk_pages = max(1, int(chunk_pages))
+    chunks_dir = os.path.join(work_dir, "chunks")
+    img_dir = os.path.join(chunks_dir, "images")
+    os.makedirs(img_dir, exist_ok=True)
+
+    src_doc = fitz.open(split_pdf_path)
+    total_pages = len(src_doc)
+    src_doc.close()
+
+    ranges: List[Tuple[int, int]] = [
+        (start, min(start + chunk_pages, total_pages))
+        for start in range(0, total_pages, chunk_pages)
+    ]
+    num_chunks = len(ranges)
+
+    def chunk_path(idx: int) -> str:
+        return os.path.join(chunks_dir, f"chunk_{idx:04d}.json")
+
+    missing = [
+        (idx, start_p, end_p)
+        for idx, (start_p, end_p) in enumerate(ranges)
+        if not os.path.exists(chunk_path(idx))
+    ]
+
+    if not missing:
+        print(f"⏭️ 모든 청크({num_chunks}개, 총 {total_pages}페이지) 체크포인트 완료됨 → GPU 모델 로딩 생략!")
+    else:
+        done_count = num_chunks - len(missing)
+        print(
+            f"2/4 Marker GPU 처리 시작: 전체 {num_chunks}개 청크 중 "
+            f"{done_count}개 완료(건너뜀), {len(missing)}개 남음 (청크당 {chunk_pages}페이지)"
+        )
+
+        from marker.converters.pdf import PdfConverter
+        from marker.models import create_model_dict
+        from marker.config.parser import ConfigParser
+        from marker.output import text_from_rendered
+
+        print("Marker (Surya 레이아웃 + OCR) 모델 로딩 중... (첫 실행 시 모델 다운로드 1~2분 소요)")
+        config_dict = {
+            "output_format": "markdown",
+            "paginate_output": True,
+            "force_ocr": force_ocr,
+            "languages": languages,
+        }
+        config_parser = ConfigParser(config_dict)
+        model_dict = create_model_dict()
+        converter = PdfConverter(
+            config=config_parser.generate_config_dict(),
+            artifact_dict=model_dict,
+            processor_list=config_parser.get_processors(),
+            renderer=config_parser.get_renderer(),
+        )
+
+        tmp_pdf = os.path.join(chunks_dir, "_tmp_chunk.pdf")
+        full_doc = fitz.open(split_pdf_path)
+
+        try:
+            for chunk_idx, start_p, end_p in tqdm(missing, desc="2/4 청크별 Marker OCR"):
+                expected = end_p - start_p
+                sub_doc = fitz.open()
+                sub_doc.insert_pdf(full_doc, from_page=start_p, to_page=end_p - 1)
+                sub_doc.save(tmp_pdf)
+                sub_doc.close()
+
+                t0 = time.time()
+                rendered = converter(tmp_pdf)
+                raw_md, _, images = text_from_rendered(rendered)
+                elapsed = time.time() - t0
+
+                per_page_md = _parse_marker_pages(raw_md, expected)
+
+                # Save extracted images with unique chunk-prefixed keys so chunks never collide
+                image_files: Dict[str, str] = {}
+                for k, (orig_name, pil_img) in enumerate((images or {}).items()):
+                    try:
+                        unique_key = f"c{chunk_idx:04d}_{orig_name}"
+                        filename = f"c{chunk_idx:04d}_fig_{k + 1}.png"
+                        save_path = os.path.join(img_dir, filename)
+                        pil_img.save(save_path, format="PNG")
+                        image_files[unique_key] = filename
+                        per_page_md = [
+                            p.replace(f"({orig_name})", f"({unique_key})")
+                            for p in per_page_md
+                        ]
+                    except Exception:
+                        pass
+
+                payload = {
+                    "start_page": start_p,
+                    "end_page": end_p,
+                    "per_page_md": per_page_md,
+                    "image_files": image_files,
+                }
+                final_cp = chunk_path(chunk_idx)
+                tmp_cp = f"{final_cp}.tmp"
+                with open(tmp_cp, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False)
+                os.replace(tmp_cp, final_cp)
+
+                if os.path.exists(tmp_pdf):
+                    try:
+                        os.remove(tmp_pdf)
+                    except OSError:
+                        pass
+
+                print(
+                    f"💾 체크포인트 저장 완료: 청크 {chunk_idx + 1}/{num_chunks} "
+                    f"(p.{start_p + 1}~{end_p}, {elapsed:.1f}초, 이미지 {len(image_files)}개)"
+                )
+        finally:
+            full_doc.close()
+            if os.path.exists(tmp_pdf):
+                try:
+                    os.remove(tmp_pdf)
+                except OSError:
+                    pass
+
+    # Merge all chunk checkpoints in order
+    all_per_page_md: List[str] = []
+    images_dict: Dict[str, Image.Image] = {}
+
+    for idx in range(num_chunks):
+        with open(chunk_path(idx), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        all_per_page_md.extend(data.get("per_page_md", []))
+        for unique_key, filename in (data.get("image_files") or {}).items():
+            full_img_path = os.path.join(img_dir, filename)
+            if os.path.exists(full_img_path):
+                try:
+                    with Image.open(full_img_path) as im:
+                        images_dict[unique_key] = im.copy()
+                except Exception:
+                    pass
+
+    clean_md = "\n\n".join(p for p in all_per_page_md if p)
+    print(f"✅ 전체 청크 병합 완료: 총 {len(all_per_page_md)}페이지, 이미지 {len(images_dict)}개")
+    return clean_md, images_dict, all_per_page_md
+
+
 def run_marker_gpu(
     split_pdf_path: str,
     languages: str = "Korean,English",
     force_ocr: bool = True,
 ) -> Tuple[str, Dict[str, Image.Image], List[str]]:
     """
-    Run Marker (Surya layout + reading order + OCR) on GPU.
+    Run Marker (Surya layout + reading order + OCR) on GPU in a single pass.
     Returns (full_markdown, extracted_images_dict, per_page_markdown_list).
     """
     from marker.converters.pdf import PdfConverter
@@ -160,23 +340,12 @@ def run_marker_gpu(
     elapsed = time.time() - t0
     print(f"✅ Marker 분석 완료 ({elapsed:.1f}초, 추출 이미지 {len(images or {})}개)")
 
-    # Parse paginated output into per-page markdown chunks.
-    # Marker's paginate_output inserts markers like: \n\n{0}------------------------------------------------\n\n
-    page_marker_re = re.compile(r"\n*\{(\d+)\}-{10,}\n*")
-    matches = list(page_marker_re.finditer(full_md))
+    doc = fitz.open(split_pdf_path)
+    expected_pages = len(doc)
+    doc.close()
 
-    per_page_md: List[str] = []
-    if matches:
-        for i, m in enumerate(matches):
-            start = m.end()
-            end = matches[i + 1].start() if i + 1 < len(matches) else len(full_md)
-            per_page_md.append(full_md[start:end].strip())
-        # Clean markdown without page-separator bars for EPUB/MD export
-        clean_md = "\n\n".join([p for p in per_page_md if p])
-    else:
-        clean_md = full_md.strip()
-        per_page_md = [clean_md]
-
+    per_page_md = _parse_marker_pages(full_md, expected_pages)
+    clean_md = "\n\n".join([p for p in per_page_md if p])
     return clean_md, (images or {}), per_page_md
 
 
@@ -518,29 +687,47 @@ def process_book(
     make_pdf: bool = True,
     make_epub: bool = True,
     make_md: bool = True,
+    chunk_pages: int = 15,
+    resume: bool = True,
+    book_name: Optional[str] = None,
 ) -> Dict[str, str]:
     """
-    End-to-end pipeline for one captured PDF:
-    1. Split 2-page spreads into single pages
-    2. Run Marker GPU layout + OCR -> structured Markdown
+    End-to-end resumable pipeline for one captured PDF:
+    1. Split 2-page spreads into single pages (reuses existing split PDF on resume)
+    2. Run Marker GPU layout + OCR in page chunks with disk checkpoints
     3. Build structured PDF (with bookmarks + invisible search layer)
-    4. Build EPUB3 ebook (with cover + chapters + TOC)
+    4. Build EPUB3 ebook (with SVG cover + chapters + TOC + multi-device CSS)
     """
-    os.makedirs(output_dir, exist_ok=True)
-    base = os.path.splitext(os.path.basename(input_pdf_path))[0]
-    if base.endswith("_image"):
-        base = base[:-6]
+    if book_name:
+        base = book_name.strip()
+    else:
+        base = os.path.splitext(os.path.basename(input_pdf_path))[0]
+        for suffix in ("_image", "_split"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+        if base == "input":
+            base = os.path.basename(os.path.dirname(os.path.abspath(input_pdf_path))) or "book"
 
-    split_pdf = os.path.join(output_dir, f"{base}_split.pdf")
-    split_spread_pdf(
-        input_pdf_path,
-        split_pdf,
-        split_mode=split_mode,
-        skip_blank=skip_blank,
-    )
+    book_dir = os.path.join(output_dir, base)
+    os.makedirs(book_dir, exist_ok=True)
 
-    clean_md, images, per_page_md = run_marker_gpu(
+    split_pdf = os.path.join(book_dir, f"{base}_split.pdf")
+    if resume and os.path.exists(split_pdf) and os.path.getsize(split_pdf) > 0:
+        print(f"⏭️ 기존 분할 PDF 재사용: {split_pdf}")
+    elif os.path.abspath(input_pdf_path) == os.path.abspath(split_pdf):
+        print(f"⏭️ 분할 PDF 직접 사용: {split_pdf}")
+    else:
+        split_spread_pdf(
+            input_pdf_path,
+            split_pdf,
+            split_mode=split_mode,
+            skip_blank=skip_blank,
+        )
+
+    clean_md, images, per_page_md = run_marker_chunked(
         split_pdf,
+        work_dir=book_dir,
+        chunk_pages=chunk_pages,
         languages=languages,
         force_ocr=True,
     )
@@ -548,18 +735,18 @@ def process_book(
     outputs: Dict[str, str] = {}
 
     if make_md:
-        md_path = os.path.join(output_dir, f"{base}.md")
+        md_path = os.path.join(book_dir, f"{base}.md")
         with open(md_path, "w", encoding="utf-8") as f:
             f.write(clean_md)
         outputs["md"] = md_path
 
     if make_pdf:
-        pdf_path = os.path.join(output_dir, f"{base}_structured.pdf")
+        pdf_path = os.path.join(book_dir, f"{base}_structured.pdf")
         build_structured_pdf(split_pdf, per_page_md, pdf_path, book_title=base)
         outputs["pdf"] = pdf_path
 
     if make_epub:
-        epub_path = os.path.join(output_dir, f"{base}.epub")
+        epub_path = os.path.join(book_dir, f"{base}.epub")
         build_epub_from_markdown(clean_md, images, split_pdf, epub_path, book_title=base)
         outputs["epub"] = epub_path
 
