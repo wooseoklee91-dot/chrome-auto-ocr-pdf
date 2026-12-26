@@ -269,6 +269,43 @@ def build_structured_pdf(
     return output_pdf_path, len(toc)
 
 
+def _optimize_epub_image(
+    pil_img: Image.Image,
+    max_width: int = 1200,
+    max_height: Optional[int] = None,
+    quality: int = 85,
+) -> Tuple[bytes, int, int]:
+    """
+    Downscale oversized images and encode as optimized JPEG for fast rendering on E-ink, phone, tablet, and laptop.
+    Returns (jpeg_bytes, width, height).
+    """
+    img = pil_img.copy()
+    if img.mode in ("RGBA", "LA", "P"):
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        if img.mode == "P":
+            img = img.convert("RGBA")
+        alpha = img.split()[-1] if img.mode in ("RGBA", "LA") else None
+        bg.paste(img, mask=alpha)
+        img = bg
+    elif img.mode != "RGB":
+        img = img.convert("RGB")
+
+    w, h = img.size
+    scale = 1.0
+    if max_width and w > max_width:
+        scale = min(scale, max_width / float(w))
+    if max_height and h > max_height:
+        scale = min(scale, max_height / float(h))
+
+    if scale < 1.0:
+        new_size = (max(1, int(w * scale)), max(1, int(h * scale)))
+        img = img.resize(new_size, Image.LANCZOS)
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue(), img.width, img.height
+
+
 def build_epub_from_markdown(
     clean_md: str,
     images: Dict[str, Image.Image],
@@ -279,7 +316,12 @@ def build_epub_from_markdown(
     lang: str = "ko",
 ) -> str:
     """
-    Build a clean EPUB3 ebook with cover, chapter splitting, nested TOC, and Korean typography CSS.
+    Build a clean EPUB3 ebook optimized for laptops, tablets, phones, and E-ink readers:
+    - Theme-safe CSS (works in Light, Dark, Sepia, and E-ink modes)
+    - Relative typography respecting user reader font/size preferences
+    - Aspect-ratio-safe SVG cover page
+    - Downscaled optimized JPEG figures with safe viewport sizing
+    - Responsive tables for narrow mobile screens
     """
     import markdown as md_lib
     from ebooklib import epub
@@ -291,28 +333,50 @@ def build_epub_from_markdown(
     book.set_language(lang)
     book.add_author(author)
 
-    # Use page 1 of split PDF as cover image
+    # Use page 1 of split PDF as an aspect-ratio-safe SVG cover page
+    cover_page = None
     try:
         pdf_doc = fitz.open(split_pdf_path)
         if len(pdf_doc) > 0:
             pix = pdf_doc[0].get_pixmap(dpi=150, colorspace=fitz.csRGB, alpha=False)
-            book.set_cover("cover.jpg", pix.tobytes("jpeg"))
+            cover_pil = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            cover_bytes, cw, ch = _optimize_epub_image(
+                cover_pil, max_width=1200, max_height=1600, quality=85
+            )
+            try:
+                book.set_cover("cover.jpg", cover_bytes, create_page=False)
+                cover_page = epub.EpubHtml(title="표지", file_name="cover.xhtml", lang=lang)
+                cover_page.content = (
+                    f'<?xml version="1.0" encoding="utf-8"?>'
+                    f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+                    f'<head><title>Cover</title>'
+                    f'<style type="text/css">html,body{{margin:0;padding:0;height:100%;width:100%;text-align:center;}}'
+                    f'div{{margin:0;padding:0;height:100vh;width:100%;display:flex;align-items:center;justify-content:center;}}'
+                    f'svg{{max-width:100%;max-height:100%;width:100%;height:100%;}}</style>'
+                    f'</head><body><div>'
+                    f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+                    f'viewBox="0 0 {cw} {ch}" preserveAspectRatio="xMidYMid meet" width="100%" height="100%">'
+                    f'<image width="{cw}" height="{ch}" xlink:href="cover.jpg"/>'
+                    f'</svg></div></body></html>'
+                )
+                book.add_item(cover_page)
+            except TypeError:
+                book.set_cover("cover.jpg", cover_bytes)
         pdf_doc.close()
     except Exception:
-        pass
+        cover_page = None
 
-    # Add extracted images into EPUB
+    # Add extracted images into EPUB (optimized JPEG for fast E-ink page turns)
     img_name_map: Dict[str, str] = {}
     for idx, (orig_name, pil_img) in enumerate(images.items()):
         try:
-            safe_name = f"images/fig_{idx + 1}.png"
-            buf = io.BytesIO()
-            pil_img.save(buf, format="PNG")
+            safe_name = f"images/fig_{idx + 1}.jpg"
+            jpeg_bytes, _, _ = _optimize_epub_image(pil_img, max_width=1200, quality=85)
             img_item = epub.EpubItem(
                 uid=f"img_{idx + 1}",
                 file_name=safe_name,
-                media_type="image/png",
-                content=buf.getvalue(),
+                media_type="image/jpeg",
+                content=jpeg_bytes,
             )
             book.add_item(img_item)
             img_name_map[orig_name] = safe_name
@@ -324,23 +388,78 @@ def build_epub_from_markdown(
     for orig_name, safe_name in img_name_map.items():
         md_fixed = md_fixed.replace(f"({orig_name})", f"({safe_name})")
 
-    # Clean Korean book stylesheet
+    # Responsive, theme-safe Korean book stylesheet (Dark/Sepia/E-ink compatible)
     css_text = """
     body {
-      font-family: "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif;
-      line-height: 1.78;
+      color: inherit;
+      background: transparent;
+      line-height: 1.75;
       word-break: keep-all;
-      margin: 1.2em;
-      color: #1a1a1a;
+      overflow-wrap: break-word;
+      margin: 0.8em 5%;
     }
-    h1 { font-size: 1.55em; margin: 1.2em 0 0.7em; border-bottom: 1px solid #ddd; padding-bottom: 0.3em; }
-    h2 { font-size: 1.28em; margin: 1.1em 0 0.5em; }
-    h3 { font-size: 1.1em; margin: 0.9em 0 0.4em; }
-    p { margin: 0.65em 0; text-indent: 0; }
-    blockquote { border-left: 3px solid #999; padding-left: 0.9em; color: #444; margin: 0.8em 0; }
-    table { border-collapse: collapse; width: 100%; margin: 1em 0; font-size: 0.92em; }
-    th, td { border: 1px solid #ccc; padding: 6px 8px; text-align: left; }
-    img { max-width: 100%; height: auto; display: block; margin: 0.8em auto; }
+    h1, h2, h3 {
+      line-height: 1.35;
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+    h1 {
+      font-size: 1.5em;
+      margin: 1.2em 0 0.7em;
+      border-bottom: 1px solid rgba(128, 128, 128, 0.45);
+      padding-bottom: 0.3em;
+    }
+    h2 {
+      font-size: 1.25em;
+      margin: 1.1em 0 0.5em;
+    }
+    h3 {
+      font-size: 1.08em;
+      margin: 0.9em 0 0.4em;
+    }
+    p {
+      margin: 0.65em 0;
+      text-indent: 0;
+    }
+    blockquote {
+      border-left: 3px solid rgba(128, 128, 128, 0.45);
+      padding-left: 0.9em;
+      margin: 0.8em 0;
+      opacity: 0.9;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      margin: 0.9em 0;
+      font-size: 0.88em;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    th, td {
+      border: 1px solid rgba(128, 128, 128, 0.35);
+      padding: 0.4em 0.5em;
+      text-align: left;
+      vertical-align: top;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    img {
+      max-width: 100%;
+      max-height: 85vh;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      display: block;
+      margin: 0.9em auto;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    pre, code {
+      overflow-wrap: break-word;
+      white-space: pre-wrap;
+    }
     """
     style_item = epub.EpubItem(
         uid="style_book",
@@ -383,7 +502,7 @@ def build_epub_from_markdown(
     book.toc = tuple(toc_entries)
     book.add_item(epub.EpubNcx())
     book.add_item(epub.EpubNav())
-    book.spine = ["nav"] + chapters
+    book.spine = ([cover_page, "nav"] + chapters) if cover_page is not None else (["nav"] + chapters)
 
     epub.write_epub(output_epub_path, book, {})
     print(f"✅ EPUB 생성 완료: {output_epub_path} (챕터 {len(chapters)}개)")
